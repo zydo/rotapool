@@ -1,8 +1,8 @@
 # rotapool
 
-<a href="https://github.com/zydo/rotapool/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/zydo/rotapool/ci.yml?branch=main&amp;label=CI&amp;logo=githubactions&amp;logoColor=white&amp;style=for-the-badge&amp;labelColor=1f2328"></a>
-<a href="https://pypi.org/project/rotapool/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rotapool?label=PyPI&amp;logo=pypi&amp;logoColor=white&amp;color=2563eb&amp;style=for-the-badge&amp;labelColor=1f2328"></a>
-<a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/zydo/rotapool?color=6e7781&amp;style=for-the-badge&amp;labelColor=1f2328"></a>
+<a href="https://github.com/zydo/rotapool/actions/workflows/ci.yml"><img height="28" alt="CI" src="https://raw.githubusercontent.com/zydo/rotapool/badges/ci.svg"></a>
+<a href="https://pypi.org/project/rotapool/"><img height="28" alt="PyPI" src="https://raw.githubusercontent.com/zydo/rotapool/badges/pypi.svg"></a>
+<a href="LICENSE"><img height="28" alt="License: MIT" src="https://raw.githubusercontent.com/zydo/rotapool/badges/license.svg"></a>
 
 Generic async resource pool with health-aware selection, cooldown, and retry
 
