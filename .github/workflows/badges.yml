@@ -20,19 +20,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          ref: badges
-          path: badges
+          ref: main
       - run: python3 .github/scripts/badges.py
       - name: Publish changed SVGs
-        working-directory: badges
+        working-directory: .github/badges
         run: |
           git add ci.svg pypi.svg license.svg
           if ! git diff --cached --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git commit -m "Refresh README badges"
-            git push origin HEAD:badges
+            git push origin HEAD:main
           fi

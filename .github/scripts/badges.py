@@ -15,7 +15,7 @@ CLIP = (
     '<g clip-path="url(#corners)">'
 )
 
-output = Path("badges")
+output = Path(".github/badges")
 output.mkdir(exist_ok=True)
 for name, source in SOURCES.items():
     url = f"https://img.shields.io/{source}&style=for-the-badge&labelColor=1f2328"
