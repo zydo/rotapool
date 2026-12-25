@@ -8,7 +8,7 @@ from xml.etree import ElementTree
 SOURCES = {
     "ci": "github/actions/workflow/status/zydo/rotapool/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white",
     "pypi": "pypi/v/rotapool?label=PyPI&logo=pypi&logoColor=white&color=2563eb",
-    "license": "github/license/zydo/rotapool?color=6e7781",
+    "license": "badge/License-MITNC--1.1-6e7781.svg?label=License",
 }
 CLIP = (
     '<clipPath id="corners"><rect width="100%" height="100%" rx="6"/></clipPath>'
