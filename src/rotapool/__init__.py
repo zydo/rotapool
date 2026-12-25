@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
 from importlib.metadata import version as _version
 
 from .exceptions import (

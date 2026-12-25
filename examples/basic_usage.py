@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
 """Minimal ``@pool.use()`` and ``pool.run()`` -- no extra dependencies.
 
     python examples/basic_usage.py

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
 """Prometheus custom collector for :class:`rotapool.Pool`.
 
 Requires the optional extra: ``pip install "rotapool[prometheus]"``.

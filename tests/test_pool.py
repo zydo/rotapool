@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
 """Unit tests for rotapool.Pool, parametrized over the three operation shapes.
 
 A single ``async def`` body expresses the work for every test; the ``ops`` fixture

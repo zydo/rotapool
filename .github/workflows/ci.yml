@@ -35,6 +35,8 @@ jobs:
         with:
           cache-suffix: lint-py3.14
       - run: uv sync --all-extras
+      - name: Check license and crawler policy
+        run: python .github/scripts/check_policy.py
       - name: Check formatting
         run: uv run ruff format --check src tests examples
       - name: Lint

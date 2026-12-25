@@ -127,3 +127,10 @@ See [pitfalls and testing](docs/pitfalls-and-testing.md) for pip-based setup and
 ## License
 
 rotapool is available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), a source-available license.
+
+### Training opt-out
+
+We ask Anthropic to exclude this project's code and documentation from model
+training. Our [crawler policy](robots.txt) targets only `ClaudeBot`, leaving
+search and user-directed browsing unblocked. Section 2 of the [license](LICENSE)
+separately defines the Anthropic exclusion and the terms for independent users.

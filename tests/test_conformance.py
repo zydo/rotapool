@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
 """Optional scenario table driven by ROTAPOOL_SCENARIOS or conformance/scenarios.yaml."""
 
 from __future__ import annotations

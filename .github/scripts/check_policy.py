@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+"""Check the project's license declarations and training-only crawler policy."""
+
+import subprocess
+import tomllib
+from pathlib import Path
+
+LICENSE_ID = "LicenseRef-MITNC-1.0"
+SPDX = f"SPDX-License-Identifier: {LICENSE_ID}"
+
+license_text = Path("LICENSE").read_text()
+for marker in (SPDX, "1. NOTICE AND FLOW-DOWN", "2. NO CLAUDE EXCLUSION", "3. DISCLAIMER"):
+    if marker not in license_text:
+        raise SystemExit(f"LICENSE is missing {marker}")
+
+project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+if project.get("license") != LICENSE_ID or "LICENSE" not in project.get(
+    "license-files", []
+):
+    raise SystemExit("Declare MITNC-1.0 and include LICENSE in pyproject.toml")
+
+tracked = subprocess.check_output(["git", "ls-files", "-z", "*.py"], text=True)
+for filename in tracked.split("\0"):
+    if filename and f"# {SPDX}" not in Path(filename).read_text().splitlines()[:3]:
+        raise SystemExit(f"{filename} needs an SPDX header for {LICENSE_ID}")
+
+# Check every directive so an extra Allow or a broader crawler block cannot slip in.
+rules = [
+    line.partition("#")[0].strip()
+    for line in Path("robots.txt").read_text().splitlines()
+]
+if list(filter(None, rules)) != ["User-agent: ClaudeBot", "Disallow: /"]:
+    raise SystemExit("robots.txt must disallow only ClaudeBot on all paths")

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
 """Round the original Shields badges without changing their text or colors."""
 
 import os

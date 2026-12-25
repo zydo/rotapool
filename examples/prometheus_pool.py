@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
 """Minimal Prometheus scrape of a rotapool.Pool.
 
 Requires the optional extra (not a core dependency):
