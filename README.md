@@ -50,51 +50,35 @@ Requires Python 3.11+; tested on Python 3.11–3.15. Free-threaded interpreters 
 
 ## Quick Start
 
+This example simulates a rate limit on the primary resource. Run it with
+Python 3.11 or later after installing `rotapool`. It uses no network services.
+
 ```python
-import httpx
+import asyncio
 
-from rotapool import CooldownResource, DisableResource, Pool, Resource, RetryOperation
+from rotapool import CooldownResource, Pool, Resource
 
-client = httpx.AsyncClient()
 
-pool = Pool(
-    resources=[
-        Resource(resource_id="key-1", value="sk-aaa"),
-        Resource(resource_id="key-2", value="sk-bbb"),
-        Resource(resource_id="key-3", value="sk-ccc"),
-    ],
-    max_attempts=3,
-    cooldown_table=(30.0, 120.0, 300.0, 600.0),
-)
+async def fetch(resource: Resource[str]) -> str:
+    if resource.resource_id == "primary":
+        raise CooldownResource(cooldown_seconds=30, reason="rate limited")
+    return f"Served by {resource.value}"
 
-async def call_upstream(resource, url, payload):
-    try:
-        resp = await client.post(
-            url,
-            headers={"Authorization": f"Bearer {resource.value}"},
-            json=payload,
-        )
-    except httpx.TransportError:
-        raise RetryOperation(reason="transport")
 
-    if resp.status_code == 429:
-        raise CooldownResource(reason="rate limited")
-    if resp.status_code == 401:
-        raise DisableResource(reason="invalid key")
+async def main() -> None:
+    pool = Pool(
+        [Resource("primary", "server A"), Resource("backup", "server B")],
+        strategy="primary_backup",
+    )
+    print(await pool.run(fetch, retry_delay=0))  # Served by server B
 
-    return resp.json()
 
-result = await pool.run(
-    lambda resource: call_upstream(
-        resource, "https://api.example.com/v1/chat", {"prompt": "hi"}
-    ),
-)
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
-The HTTP client lives **outside** the operation and is captured by the
-closure. `@pool.use()` is a decorator shim over `pool.run()`; see
-[usage](docs/usage.md). Runnable versions of this (no httpx) and of the
-Prometheus extra live in [`examples/`](examples/).
+For HTTP requests, create the client outside the operation and reuse it across
+attempts. See the [usage guide](docs/usage.md) and [runnable examples](examples/).
 
 ## Documentation
 

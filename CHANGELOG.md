@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Adopt the MIT + NO CLAUDE License (MITNC-1.0).
+- Bind the Prometheus example to `127.0.0.1`.
+
+### Fixed
+
+- Release resource capacity before waiting to retry.
+- Isolate late results and sibling cancellation when a removed resource ID is reused.
+
 ## [0.6.0] - 2026-10-09
 
 ### Changed

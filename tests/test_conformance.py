@@ -19,9 +19,11 @@ STRATEGY = {"least_in_flight": "round_robin", "primary_backup": "primary_backup"
 
 def _scenarios_path() -> Path | None:
     env = os.environ.get("ROTAPOOL_SCENARIOS")
-    if env:
+    if env is not None:
         path = Path(env)
-        return path if path.is_file() else None
+        if not path.is_file():
+            raise pytest.UsageError(f"ROTAPOOL_SCENARIOS must name a file: {env!r}")
+        return path
     local = Path(__file__).resolve().parents[1] / "conformance/scenarios.yaml"
     return local if local.is_file() else None
 
@@ -70,7 +72,10 @@ def _load_scenarios() -> list[dict[str, Any]]:
     if path is None:
         return []
     data = yaml.safe_load(path.read_text())
-    return list(data["scenarios"])
+    scenarios = data.get("scenarios") if isinstance(data, dict) else None
+    if not isinstance(scenarios, list) or not scenarios:
+        raise pytest.UsageError(f"{path}: expected a nonempty scenarios list")
+    return scenarios
 
 
 _SCENARIOS = _load_scenarios()
@@ -324,3 +329,11 @@ async def test_conformance_scenario(scenario: dict[str, Any]) -> None:
     errors = _check(actual, scenario["expect"])
     if errors:
         pytest.fail("\n".join(errors) + f"\nactual={actual!r}")
+
+
+def test_explicit_scenarios_must_exist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ROTAPOOL_SCENARIOS", str(tmp_path / "missing.yaml"))
+    with pytest.raises(pytest.UsageError, match="ROTAPOOL_SCENARIOS"):
+        _load_scenarios()

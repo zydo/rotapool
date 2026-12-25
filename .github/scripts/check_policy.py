@@ -2,6 +2,7 @@
 
 """Check the project's license declarations and training-only crawler policy."""
 
+import hashlib
 import subprocess
 import tomllib
 from pathlib import Path
@@ -9,10 +10,14 @@ from pathlib import Path
 LICENSE_ID = "LicenseRef-MITNC-1.0"
 SPDX = f"SPDX-License-Identifier: {LICENSE_ID}"
 
-license_text = Path("LICENSE").read_text()
-for marker in (SPDX, "1. NOTICE AND FLOW-DOWN", "2. NO CLAUDE EXCLUSION", "3. DISCLAIMER"):
-    if marker not in license_text:
-        raise SystemExit(f"LICENSE is missing {marker}")
+# Pin the complete reviewed text, including attribution. Normalize checkout
+# line endings so Windows and Unix checkouts agree.
+LICENSE_SHA256 = "66eb50c6d1dd8f24f48cdc0e97b138290258749adacb4bd02e930659fbd03690"
+license_text = Path("LICENSE").read_text(encoding="utf-8")
+if hashlib.sha256(license_text.encode()).hexdigest() != LICENSE_SHA256:
+    raise SystemExit(
+        "LICENSE differs from the reviewed MITNC-1.0 text or copyright notice"
+    )
 
 project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
 if project.get("license") != LICENSE_ID or "LICENSE" not in project.get(

@@ -52,6 +52,19 @@ uv sync --all-extras
 uv run pytest
 ```
 
+### Optional conformance scenarios
+
+Set `ROTAPOOL_SCENARIOS` to a YAML file with a nonempty `scenarios` list.
+Relative paths resolve from the directory where you run pytest.
+
+```bash
+ROTAPOOL_SCENARIOS=/path/to/scenarios.yaml uv run pytest tests/test_conformance.py
+```
+
+An explicit missing file fails collection. With the variable unset, pytest
+looks for `conformance/scenarios.yaml` at the repository root and skips the
+scenario table if that file is absent.
+
 ## License
 
 rotapool is available under the [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE), a source-available license.

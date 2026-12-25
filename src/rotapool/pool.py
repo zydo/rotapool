@@ -452,23 +452,14 @@ class Pool(AgentReadableMixin, Generic[T]):
             except CooldownResource as e:
                 await self._on_cooldown(usage, cooldown_seconds=e.cooldown_seconds)
                 last_error = e
-                if attempt_num < effective_attempts - 1:
-                    await self._sleep_before_retry(retry_delay, deadline)
-                continue
 
             except DisableResource as e:
                 await self._on_disable(usage)
                 last_error = e
-                if attempt_num < effective_attempts - 1:
-                    await self._sleep_before_retry(retry_delay, deadline)
-                continue
 
             except RetryOperation as e:
                 self._pool_counters.retries += 1
                 last_error = e
-                if attempt_num < effective_attempts - 1:
-                    await self._sleep_before_retry(retry_delay, deadline)
-                continue
 
             except asyncio.CancelledError:
                 # Sibling cancellation targets the operation handle, not the task
@@ -482,8 +473,8 @@ class Pool(AgentReadableMixin, Generic[T]):
                     raise
                 # SPEC CANCEL-03: exhausted last-error is the health signal
                 # that cancelled us, not a raw CancelledError.
-                res = self._resources.get(usage.resource_id)
-                if res is not None and res.status == "disabled":
+                # The ID may have been reused since cancellation.
+                if usage.cancelled_by_disable:
                     last_error = DisableResource(
                         reason="cancelled by a sibling usage failure"
                     )
@@ -491,9 +482,6 @@ class Pool(AgentReadableMixin, Generic[T]):
                     last_error = CooldownResource(
                         reason="cancelled by a sibling usage failure"
                     )
-                if attempt_num < effective_attempts - 1:
-                    await self._sleep_before_retry(retry_delay, deadline)
-                continue
 
             except Exception:
                 # Ordinary user/business exception: the resource is fine.
@@ -503,6 +491,10 @@ class Pool(AgentReadableMixin, Generic[T]):
 
             finally:
                 await self._cleanup_usage(usage)
+
+            # Only retryable failures reach here. Backoff consumes no capacity.
+            if attempt_num < effective_attempts - 1:
+                await self._sleep_before_retry(retry_delay, deadline)
 
         # Loop only exits without returning when an attempt failed and set last_error;
         # a clean exit (no failure) returns from inside the loop.
@@ -793,10 +785,18 @@ class Pool(AgentReadableMixin, Generic[T]):
         with one overlap caveat: usages still draining from the removed
         resource count toward the re-added one's in-flight total (and hence
         its ``max_in_flight``) until they finish, so capacity is enforced
-        conservatively during the overlap.
+        conservatively during the overlap. Late results and sibling cancellations
+        stay within the original membership.
         """
         async with self._lock:
             self._get_resource(resource_id)
+            # Keep shared capacity accounting by ID, but isolate health signals
+            # and cancellation across successive memberships of that ID.
+            group = object()
+            for uid in self._inflight_by_resource.get(resource_id, ()):
+                usage = self._usages[uid]
+                if usage.retired_group is None:
+                    usage.retired_group = group
             # Drop the resource first so stats() membership is the source of
             # truth; a racy stats() may briefly see zeros for a still-listed
             # id, never a ghost series for a removed one.
@@ -1028,6 +1028,8 @@ class Pool(AgentReadableMixin, Generic[T]):
         async with self._lock:
             usage.status = "done"
             self._pool_counters.successes += 1
+            if usage.retired_group is not None:
+                return
             rc = self._resource_counters.get(usage.resource_id)
             if rc is not None:
                 rc.successes += 1
@@ -1052,7 +1054,11 @@ class Pool(AgentReadableMixin, Generic[T]):
         async with self._lock:
             usage.status = "done"
             resource = self._resources.get(usage.resource_id)
-            if resource is None or resource.status == "disabled":
+            if (
+                usage.retired_group is not None
+                or resource is None
+                or resource.status == "disabled"
+            ):
                 pass
             else:
                 old_status = resource.status
@@ -1109,16 +1115,16 @@ class Pool(AgentReadableMixin, Generic[T]):
         async with self._lock:
             usage.status = "done"
             resource = self._resources.get(usage.resource_id)
-            if resource is not None:
+            if usage.retired_group is None and resource is not None:
                 self._set_resource_status_locked(resource, "disabled")
 
             if self._cancel_siblings:
-                to_cancel = self._collect_younger_usages_locked(usage)
+                to_cancel = self._collect_younger_usages_locked(usage, disabled=True)
             n_cancel = len(to_cancel)
             if n_cancel:
                 self._pool_counters.sibling_cancels += n_cancel
                 rc = self._resource_counters.get(usage.resource_id)
-                if rc is not None:
+                if usage.retired_group is None and rc is not None:
                     rc.sibling_cancels += n_cancel
             self._wait_pulse.set()
 
@@ -1137,7 +1143,9 @@ class Pool(AgentReadableMixin, Generic[T]):
 
             self._usages.pop(usage.usage_id, None)
 
-    def _collect_younger_usages_locked(self, failed_usage: Usage) -> list[Usage]:
+    def _collect_younger_usages_locked(
+        self, failed_usage: Usage, *, disabled: bool = False
+    ) -> list[Usage]:
         """Mark and return usages on the same resource acquired after failed.
 
         MUST be called with `self._lock` held. Older usages are NOT touched -- they may
@@ -1152,10 +1160,12 @@ class Pool(AgentReadableMixin, Generic[T]):
                 continue
             if (
                 other.status == "in_flight"
+                and other.retired_group is failed_usage.retired_group
                 and other.acquisition_order > failed_usage.acquisition_order
                 and other.usage_id != failed_usage.usage_id
             ):
                 other.status = "cancelled"
+                other.cancelled_by_disable = disabled
                 to_cancel.append(other)
         return to_cancel
 

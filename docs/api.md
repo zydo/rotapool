@@ -217,7 +217,8 @@ await pool.remove(resource_id: str) -> None
 # Wakes wait_for_cooldown sleepers. Raises KeyError for an unknown resource_id.
 # Re-adding the id later starts fresh, except that usages still draining from
 # the removed resource count toward the re-added one's max_in_flight until
-# they finish (conservative during the overlap).
+# they finish. Their health signals and sibling cancellations stay within
+# the removed membership.
 ```
 
 ## `rotapool.Resource[T]`

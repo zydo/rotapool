@@ -2927,3 +2927,102 @@ class TestStats:
         assert "Do not construct" in rs_notes
         assert "status_one_hot()" in rs_notes
         assert "max_in_flight_gauge" in rs_notes
+
+
+@pytest.mark.parametrize("signal", [None, CooldownResource, DisableResource])
+async def test_draining_usage_cannot_affect_replacement(
+    ops: Ops, signal: type[Exception] | None
+) -> None:
+    pool = Pool(_res(1))
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def draining(r: Resource[str]) -> str:
+        started.set()
+        await finish.wait()
+        if signal:
+            raise signal()
+        return r.value
+
+    old = asyncio.create_task(pool.run(ops.op(draining)))
+    await started.wait()
+    await pool.remove("r0")
+    await pool.add("r0", "replacement")
+    started.clear()
+    release = asyncio.Event()
+
+    async def replacement(r: Resource[str]) -> str:
+        started.set()
+        await release.wait()
+        return r.value
+
+    new = asyncio.create_task(pool.run(ops.op(replacement)))
+    await started.wait()
+    finish.set()
+    try:
+        if signal:
+            with pytest.raises(PoolExhausted):
+                await old
+        else:
+            assert await old == "v0"
+    finally:
+        release.set()
+        result = await asyncio.gather(new, return_exceptions=True)
+    assert result == ["replacement"]
+    stats = pool.stats().resources["r0"]
+    assert stats.status == "healthy"
+    assert stats.successes == 1
+    assert stats.sibling_cancels == 0
+
+
+async def test_retry_backoff_frees_capacity(ops: Ops) -> None:
+    pool = Pool([Resource("r0", "v0", max_in_flight=1)])
+    paused, resume = asyncio.Event(), asyncio.Event()
+
+    async def backoff(delay: float) -> None:
+        paused.set()
+        await resume.wait()
+
+    async def transient(r: Resource[str]) -> str:
+        if not paused.is_set():
+            raise RetryOperation()
+        return r.value
+
+    pool._sleep = backoff  # noqa: SLF001
+    retry = asyncio.create_task(pool.run(ops.op(transient), wait_for_cooldown=True))
+    await paused.wait()
+    try:
+        assert pool.snapshot()["r0"]["in_flight"] == 0
+        assert await pool.run(ops.identity()) == "v0"
+    finally:
+        resume.set()
+        assert await retry == "v0"
+
+
+async def test_retired_siblings_keep_the_original_disable_signal() -> None:
+    pool = Pool(_res(1))
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def older(_: Resource[str]) -> str:
+        started.set()
+        await release.wait()
+        raise DisableResource()
+
+    async def younger(_: Resource[str]) -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    async with asyncio.timeout(3):
+        first = asyncio.create_task(pool.run(older))
+        await started.wait()
+        started.clear()
+        second = asyncio.create_task(pool.run(younger))
+        await started.wait()
+        await pool.remove("r0")
+        await pool.add("r0", "replacement")
+        release.set()
+        with pytest.raises(PoolExhausted, match="DisableResource"):
+            await first
+        with pytest.raises(PoolExhausted, match="DisableResource"):
+            await second
+    assert pool.stats().resources["r0"].sibling_cancels == 0

@@ -90,7 +90,7 @@ def main() -> None:
         print(generate_latest(registry).decode(), end="")
         return
 
-    start_http_server(args.port, registry=registry)
+    start_http_server(args.port, addr="127.0.0.1", registry=registry)
     print(f"scrape http://127.0.0.1:{args.port}/metrics  (Ctrl-C to stop)")
     try:
         asyncio.run(drive(3600.0))

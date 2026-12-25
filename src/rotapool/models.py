@@ -78,6 +78,9 @@ class Usage:
     acquisition_order: int
     task: asyncio.Future | None = None
     status: UsageStatus = "in_flight"
+    cancelled_by_disable: bool = False
+    # Draining siblings share a token, never the removed resource or its value.
+    retired_group: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
