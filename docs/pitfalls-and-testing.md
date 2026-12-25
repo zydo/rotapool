@@ -54,4 +54,4 @@ uv run pytest
 
 ## License
 
-MIT
+rotapool is available under the [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE), a source-available license.

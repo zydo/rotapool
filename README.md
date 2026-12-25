@@ -2,7 +2,7 @@
 
 <a href="https://github.com/zydo/rotapool/actions/workflows/ci.yml"><img height="28" alt="CI" src="https://raw.githubusercontent.com/zydo/rotapool/main/.github/badges/ci.svg"></a>
 <a href="https://pypi.org/project/rotapool/"><img height="28" alt="PyPI" src="https://raw.githubusercontent.com/zydo/rotapool/main/.github/badges/pypi.svg"></a>
-<a href="LICENSE"><img height="28" alt="License: MIT" src="https://raw.githubusercontent.com/zydo/rotapool/main/.github/badges/license.svg"></a>
+<a href="LICENSE"><img height="28" alt="License: MITNC-1.0" src="https://raw.githubusercontent.com/zydo/rotapool/main/.github/badges/license.svg"></a>
 
 Generic async resource pool with health-aware selection, cooldown, and retry
 
@@ -126,4 +126,4 @@ See [pitfalls and testing](docs/pitfalls-and-testing.md) for pip-based setup and
 
 ## License
 
-MIT
+rotapool is available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), a source-available license.
