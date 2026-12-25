@@ -20,7 +20,7 @@ jobs:
       github.event.workflow_run.pull_requests[0].number
     runs-on: ubuntu-latest
     steps:
-      - name: Squash merge the tested Dependabot commit
+      - name: Squash merge and delete the tested Dependabot branch
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.workflow_run.pull_requests[0].number }}
@@ -31,10 +31,26 @@ jobs:
           if ! jq -e '
             .user.login == "dependabot[bot]" and
             .head.repo.full_name == env.GITHUB_REPOSITORY and
+            (.head.ref | startswith("dependabot/")) and
             .head.sha == env.TESTED_SHA and
             .base.ref == "main" and .state == "open" and (.draft == false)
           ' <<< "$pr" > /dev/null; then
             echo "Skipping ineligible or superseded PR."
             exit 0
           fi
-          gh api --method PUT "$endpoint/merge" -f sha="$TESTED_SHA" -f merge_method=squash
+          merged=$(gh api --method PUT "$endpoint/merge" -f sha="$TESTED_SHA" -f merge_method=squash --jq '.merged')
+          if [[ "$merged" != true ]]; then
+            echo "PR #$PR was not merged."
+            exit 1
+          fi
+
+          # Delete only if the branch still points to the tested commit.
+          ref="refs/heads/$(jq -r '.head.ref' <<< "$pr")"
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git init --bare --quiet "$RUNNER_TEMP/cleanup.git"
+          cd "$RUNNER_TEMP/cleanup.git"
+          git config credential.helper '!gh auth git-credential'
+          current=$(git ls-remote --heads "$remote" "$ref")
+          if [[ "$current" == "$TESTED_SHA"$'\t'"$ref" ]]; then
+            git push --force-with-lease="$ref:$TESTED_SHA" "$remote" ":$ref"
+          fi
