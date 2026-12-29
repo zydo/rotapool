@@ -2,6 +2,21 @@
 
 ## `rotapool.Pool[T]`
 
+Pass policy options by keyword so their meaning stays clear.
+
+```python
+from rotapool import Pool, Resource
+
+pool = Pool(
+    [Resource("worker", "server A", max_in_flight=4)],
+    cancel_siblings=False,
+    max_attempts=1,
+    probe_on_recovery=True,
+)
+```
+
+Constructor parameters in declaration order
+
 ```python
 pool = Pool(
     resources: list[Resource[T]] | dict[str, Resource[T]],
@@ -30,9 +45,9 @@ pool = Pool(
     #                  resource in list/dict order (ordering is the priority ranking).
     #                  Pool-level by design; not overridable per call. See "Selection".
 
-    on_state_change: Callable[[str, ResourceStatus, ResourceStatus], None] | None = None,
+    on_state_change: Callable[[str, ResourceStatus, ResourceStatus, int], None] | None = None,
     # on_state_change: Monitoring hook called as on_state_change(resource_id,
-    #                  old_status, new_status) the moment a resource's health status
+    #                  old_status, new_status, seq) when a resource's health status
     #                  changes, so operators can log/alert without polling snapshot().
     #                  Fired for: CooldownResource (healthy -> cooling_down, and
     #                  cooling_down -> cooling_down for escalations/extensions -- every
@@ -45,18 +60,17 @@ pool = Pool(
     #                  Exceptions are logged to the "rotapool" logger and swallowed.
     #                  Do not use it as a metrics bus.
 
-    probe_on_recovery: bool = False,
-    # probe_on_recovery: When True, cooldown expiry admits the resource with
-    #                  effective max_in_flight=1 until a success. Default False.
-
     cancel_siblings: bool = True,
     # cancel_siblings: When True (default), a CooldownResource / DisableResource
     #                  signal cancels strictly-younger in-flight usages on the same
     #                  resource so they retry elsewhere. When False, those usages run
     #                  to completion. Admin disable() never cancels in-flight work.
-    #                  Cancellation is at-least-once: the cancelled operation may
-    #                  already have reached the backend. Non-idempotent operations
-    #                  MUST pass False.
+    #                  To prevent replay by the pool, set cancel_siblings=False
+    #                  and max_attempts=1. The signalling call can otherwise retry.
+
+    probe_on_recovery: bool = False,
+    # probe_on_recovery: When True, the effective cap is one after cooldown expiry
+    #                  until a call admitted during this recovery succeeds.
 )
 ```
 
@@ -65,8 +79,9 @@ await pool.run(
     operation: Callable[[Resource[T]], Awaitable[R]],
     # operation:       Callable receiving the selected Resource and returning an
     #                  Awaitable. Raise CooldownResource or DisableResource to
-    #                  signal resource health. Any other exception is treated as
-    #                  "resource is fine" and propagates to the caller.
+    #                  signal resource health. RetryOperation retries without
+    #                  changing health. Other ordinary exceptions count as a
+    #                  healthy resource and propagate to the caller.
     #                  Accepted return types:
     #                    - coroutine          (typical async def)        -- cancellable
     #                    - asyncio.Future     (e.g. loop.create_future)  -- cancellable
@@ -108,9 +123,8 @@ await pool.run(
 
     request_id: str | None = None,
     # request_id:      Opaque string attached to every Usage created by this call.
-    #                  Auto-generated UUID when None. 0.5 keeps this default; 0.6
-    #                  may stop auto-generating (omitted request_id would then be
-    #                  empty). @pool.use() does not forward request_id.
+    #                  An omitted, None or empty ID generates one UUID per run.
+    #                  @pool.use() does not forward request_id.
 ) -> R
 ```
 
@@ -161,8 +175,8 @@ pool.stats() -> PoolStats
 # PoolStats
 #   resources: dict[str, ResourceStats]      # insertion order, current members
 #   in_flight: int                           # sum of current in_flight
-#   eligible: int                            # healthy and under max_in_flight
-#   saturated: int                           # healthy and at max_in_flight
+#   eligible: int                            # healthy and below the effective limit
+#   saturated: int                           # healthy and at or above that limit
 #   by_status: dict[status, int]             # always all three keys, zeros included
 #   attempts, successes, cooldowns, disables, sibling_cancels, retries: int  # lifetime
 #   runs_ok, runs_exhausted, runs_error, runs_cancelled: int                 # lifetime
@@ -171,6 +185,8 @@ pool.stats() -> PoolStats
 #   status, in_flight, max_in_flight, consecutive_cooldown,
 #   cooldown_seconds_remaining
 #   acquires, successes, cooldowns, disables, sibling_cancels
+#   probing                                  # True during half-open recovery
+#   effective_max_in_flight                  # 1 when probing, else max_in_flight
 #   eligible / saturated                     # derived bools
 #   max_in_flight_gauge                      # +Inf when max_in_flight is None
 #   status_one_hot()                         # {healthy: 0|1, cooling_down: ..., disabled: ...}
@@ -223,6 +239,10 @@ await pool.remove(resource_id: str) -> None
 
 ## `rotapool.Resource[T]`
 
+The same instance passed to two pool constructors on the same event loop
+shares health and capacity. A new instance with the same ID has its own
+limit. See [sharing resources](behavior.md#sharing-resources).
+
 ```python
 resource = Resource(
     resource_id: str,
@@ -249,7 +269,8 @@ resource = Resource(
 
     consecutive_cooldown: int = 0,
     # consecutive_cooldown: Number of consecutive CooldownResource signals. Indexes into
-    #                       the pool's cooldown_table. Resets to 0 on next success.
+    #                       the pool's cooldown_table. Resets on a successful
+    #                       attempt admitted after the latest cooldown or on enable().
     #                       Managed by the framework -- do not set manually.
 )
 ```
@@ -293,18 +314,30 @@ Import from `rotapool.prometheus`, not `rotapool`. Register **one** collector
 per Prometheus registry; a second collector with the same metric names raises
 `ValueError`. Distinguish pools with the `pool` label.
 
+Choose one registration method. For a single pool, `pool_name` defaults to `"default"`.
+
 ```python
-from prometheus_client import REGISTRY
 from rotapool.prometheus import PoolCollector
 
-# Single pool (pool_name defaults to "default"):
-REGISTRY.register(PoolCollector(pool, pool_name="api_keys"))
+PoolCollector(pool, pool_name="api_keys").register()
+```
 
-# Several pools -- one collector, not two:
-REGISTRY.register(PoolCollector(pools={"api_keys": keys, "proxies": proxies}))
+For multiple pools, register a mapping instead.
 
-# Or build it up:
-PoolCollector().add(keys, pool_name="api_keys").add(proxies, pool_name="proxies").register()
+```python
+from rotapool.prometheus import PoolCollector
+
+PoolCollector(pools={"api_keys": keys, "proxies": proxies}).register()
+```
+
+Alternatively, add pools to one collector as they become available.
+
+```python
+from rotapool.prometheus import PoolCollector
+
+collector = PoolCollector().register()
+collector.add(keys, pool_name="api_keys")
+collector.add(proxies, pool_name="proxies")
 ```
 
 ```python

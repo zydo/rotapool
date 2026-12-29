@@ -13,9 +13,10 @@ from prometheus_client import REGISTRY
 from rotapool.prometheus import PoolCollector
 
 REGISTRY.register(PoolCollector(pool, pool_name="api_keys"))
-# or several pools on the same collector:
-REGISTRY.register(PoolCollector(pools={"api_keys": keys, "proxies": proxies}))
 ```
+
+For several pools, pass ``pools={"api_keys": keys, "proxies": proxies}``
+to the collector in place of the single pool and name.
 
 Metric names are frozen. Pool-level counters come from :meth:`Pool.stats`
 lifetime totals, never from summing per-resource counters (that would drop
@@ -109,7 +110,7 @@ def _empty_families() -> list[Any]:
         ),
         CounterMetricFamily(
             SIBLING_CANCELS_TOTAL,
-            "Younger in-flight usages cancelled by a sibling cooldown or disable.",
+            "Cancellation requests accepted by younger sibling operation handles.",
             labels=["pool"],
         ),
         CounterMetricFamily(
@@ -124,12 +125,12 @@ def _empty_families() -> list[Any]:
         ),
         GaugeMetricFamily(
             ELIGIBLE,
-            "Resources selectable right now (healthy and under max_in_flight).",
+            "Healthy resources below their effective concurrency limit.",
             labels=["pool"],
         ),
         GaugeMetricFamily(
             SATURATED,
-            "Healthy resources at max_in_flight.",
+            "Healthy resources at or above their effective concurrency limit.",
             labels=["pool"],
         ),
         GaugeMetricFamily(
@@ -149,7 +150,7 @@ def _empty_families() -> list[Any]:
         ),
         GaugeMetricFamily(
             RESOURCE_MAX_IN_FLIGHT,
-            "Concurrency cap; +Inf when unlimited.",
+            "Configured concurrency cap, +Inf when unlimited.",
             labels=["pool", "resource_id"],
         ),
         GaugeMetricFamily(
@@ -184,7 +185,7 @@ def _empty_families() -> list[Any]:
         ),
         CounterMetricFamily(
             RESOURCE_SIBLING_CANCELS_TOTAL,
-            "Younger usages on this resource cancelled by a sibling failure.",
+            "Sibling cancellation requests accepted on this resource.",
             labels=["pool", "resource_id"],
         ),
     ]
@@ -255,10 +256,12 @@ not also scrape ``snapshot()`` into Prometheus.
 ```python
 from prometheus_client import REGISTRY
 from rotapool.prometheus import PoolCollector
-REGISTRY.register(PoolCollector(pool, pool_name="api_keys"))
-# several pools, one collector:
-REGISTRY.register(PoolCollector(pools={"a": p1, "b": p2}))
+collector = PoolCollector(pool, pool_name="api_keys")
+REGISTRY.register(collector)
 ```
+
+For more pools use ``collector.add(other, pool_name="proxies")`` or
+construct the collector with ``pools={"a": p1, "b": p2}``.
 
 ``add()`` and ``register()`` return self for chaining. Frozen metric names
 are module-level constants on ``rotapool.prometheus``.

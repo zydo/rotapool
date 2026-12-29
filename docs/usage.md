@@ -88,7 +88,7 @@ A script that runs both this decorator and `pool.run()` without httpx is [`examp
 
 ## Option 2: Direct `run()`
 
-`@pool.use()` is a thin shim over `pool.run()`, but it only accepts the policy knobs that are safe to fix at decoration time (`max_attempts`, `deadline`, `retry_delay`, `wait_for_cooldown`). Anything that needs to vary per call must go through `run()` directly -- most notably `request_id`, which is meant to correlate with caller-side context, such as an inbound HTTP request id, and would be wrong to bake into the decorator. Omitting `request_id` on `run()` auto-generates a UUID in 0.5; 0.6 may stop doing that.
+`@pool.use()` fixes its options at decoration time. Use `run()` for a fresh absolute deadline on each call or to pass a `request_id` from an incoming request. An omitted, empty or `None` ID generates one UUID for all attempts in that run. The decorator does not forward `request_id` to the pool.
 
 Use `run()` directly when you want per-call overrides or when the call site cannot be decorated:
 
@@ -114,7 +114,7 @@ result = await pool.run(
     deadline=time.monotonic() + 30, # Gates the start of each attempt (not in-flight work); None = no deadline
     retry_delay=0.5,                # Base pause between failed attempts (jittered +/-50%)
     wait_for_cooldown=False,        # Wait out the earliest cooldown instead of failing fast
-    request_id="req-abc",           # Opaque string attached to every Usage; auto-UUID when None (0.6 may stop)
+    request_id="req-abc",           # One correlation ID across all attempts
 )
 ```
 
@@ -146,9 +146,8 @@ Resource(resource_id="gpu-0", value="cuda:0", max_in_flight=1)
 #    via task.cancel() on resource failure.
 @pool.use()
 async def call_async(resource, payload):
-    async with httpx.AsyncClient() as client:
-        return await client.post(url, json=payload,
-                                 headers={"Authorization": f"Bearer {resource.value}"})
+    return await client.post(url, json=payload,
+                             headers={"Authorization": f"Bearer {resource.value}"})
 
 # 2. Sync function returning a coroutine -- accepted.
 #    Useful when you want to construct the coroutine yourself or thread args.

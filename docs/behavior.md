@@ -9,6 +9,22 @@ Among resources that are not disabled, not cooling down, and not at `max_in_flig
 
 Selection and usage registration are atomic under one lock acquisition.
 
+### Sharing resources
+
+Use a single pool with `max_in_flight=1` for an exclusive backend. If two
+selection strategies are needed, pass the **same Resource instance** to
+both constructors and use the pools on the same event loop. They share
+health, acquisition time, cooldowns, wakeups and the configured concurrency
+limit. Use the same `probe_on_recovery` setting in both pools so both apply
+the same limit during recovery.
+
+Each pool keeps its own membership, retry policy, sibling cancellations,
+hooks and counters. Both report the shared resource's current load, so
+summing their in-flight gauges would count the same work twice.
+Removing a resource from one pool leaves it in the other pool.
+Separate instances have independent limits even if the IDs or values
+match. `add(Resource(...))` creates a fresh instance.
+
 ### Example: `primary_backup` for a paid-tier primary with a free-tier fallback
 
 Send every request to the paid key first; only spill over to the free key when the primary is rate-limited (cooling down) or the paid quota is exhausted (disabled). Resource ordering in the list is the priority ranking -- the pool will never reach for `free-fallback` while `paid-primary` is still healthy and below capacity.
@@ -52,9 +68,9 @@ Each consecutive `CooldownResource` from the same resource escalates the cooldow
 | 3rd               | 300s     |
 | 4th+              | 600s     |
 
-You can override per event: `CooldownResource(cooldown_seconds=5)`, for example from a `Retry-After` header. The counter resets on the next success. An explicit cooldown is a floor, not a replacement: the new expiry is `max(current, now + seconds)`, so a short `Retry-After` never shortens a longer cooldown that is already running on that resource.
+Use `CooldownResource(cooldown_seconds=5)` to specify an event's duration, for example from a `Retry-After` header. The new expiry is `max(current, now + seconds)`, so a short value preserves any longer cooldown already in effect. The counter resets when an attempt admitted after the latest cooldown succeeds.
 
-Pass `probe_on_recovery=True` to admit an expired resource with effective `max_in_flight=1` until a success (half-open). The default is off: expiry restores the configured cap for every caller at once.
+With `probe_on_recovery=True`, the effective limit stays at one after expiry until an attempt admitted during recovery succeeds. Older calls still consume capacity as they drain. Their success cannot complete the probe. By default expiry restores the configured limit immediately.
 
 Custom tables are supported per pool:
 
@@ -67,9 +83,9 @@ pool = Pool(
 
 ## In-Flight Cancellation
 
-When a resource receives a `CooldownResource` or `DisableResource` signal, the framework cancels younger in-flight usages on the same resource **if** `cancel_siblings=True` (the default). Older usages are left alone -- they may still succeed. This maximizes throughput while avoiding doomed requests. Pass `cancel_siblings=False` to let younger usages run to completion; rotapool then provides at-least-once execution only for the signalling usage's own retries, not for cancelled siblings.
+By default, a `CooldownResource` or `DisableResource` signal requests cancellation of younger in-flight usages on the same resource in this pool. Older usages finish normally. Pass `cancel_siblings=False` to let younger usages finish too.
 
-rotapool provides **at-least-once** execution when sibling cancellation is on: a cancelled operation MAY already have produced side effects upstream. Operations that are not idempotent MUST set `cancel_siblings=False`.
+Retries have **at-least-once** semantics. A cancelled operation may already have produced side effects upstream. Reuse an upstream idempotency key across attempts when possible. To prevent the pool from replaying an operation, combine `cancel_siblings=False` with `max_attempts=1`. Disabling sibling cancellation alone still allows the operation's own `RetryOperation`, `CooldownResource` and `DisableResource` signals to trigger retries. The pool's `request_id` is for correlation and provides no upstream deduplication.
 
 Cancellation is best-effort: it works when the operation returns a coroutine (the framework wraps it in an `asyncio.Task`) or an `asyncio.Future` (cancelled directly). For plain awaitables with no `.cancel()` handle, cancellation silently no-ops for that usage and it runs to natural completion. Within a coroutine, the underlying I/O is only truly aborted if the operation uses cancellation-aware async libraries such as `httpx.AsyncClient` or `aiohttp`.
 
@@ -83,7 +99,7 @@ By default, `run()` fails fast: when no resource is eligible at the start of an 
 
 With a `deadline`, the wait only happens when the earliest cooldown ends before it; otherwise `PoolExhausted` raises immediately rather than sleeping out a wait that provably cannot help.
 
-The wake-up is jittered too: each waiter sleeps an extra `retry_delay * uniform(0, 1)` past the expiry, capped by `deadline`, so concurrent waiters do not all fire at the recovered resource in the same instant. As with the retry pause, `retry_delay=0` disables the jitter.
+Each waiter sleeps an extra `retry_delay * uniform(0, 1)` past the expiry, capped by `deadline`, to spread out requests after recovery. Set `retry_delay=0` to disable jitter. The pool checks the deadline again after every wake. At or beyond the deadline it raises `PoolExhausted` without starting or counting another attempt. An operation already in flight can finish.
 
 Waiters also wake when the plan they are sleeping on changes. `pool.add()` and `pool.enable()` wake them so they can acquire the new capacity immediately. `pool.disable()`, `pool.remove()`, and a `DisableResource` signal wake them so they fail fast instead of sleeping out a cooldown that no longer matters. A `CooldownResource` signal wakes them so they recompute an extended expiry.
 
@@ -111,7 +127,7 @@ There are three surfaces; they do different jobs.
 
 `runs_ok` is a normal return, `runs_exhausted` is `PoolExhausted`, `runs_error` is any other exception from the operation (the resource is still marked healthy), and `runs_cancelled` is outer caller cancellation. Constructor / argument `ValueError` is not a run and is not counted. `cooldowns` counts every `CooldownResource` event, including escalations (`cooling_down -> cooling_down`). `disables` counts real transitions to disabled (signal or admin), not no-op admin calls.
 
-Derived pool gauges: `eligible` is effectively healthy and under `max_in_flight`; `saturated` is effectively healthy and at `max_in_flight`; cooling or disabled resources are neither.
+Pool and resource gauges use the same admission limit. A healthy resource is `eligible` below `effective_max_in_flight` and `saturated` at or above it. Cooling or disabled resources are neither. During a recovery probe, `ResourceStats.probing` is true and the effective limit is one, even before the next acquisition. `max_in_flight` and its Prometheus gauge retain the configured limit.
 
 `prometheus_client` is not a core dependency. Install `rotapool[prometheus]` and register one `PoolCollector` per registry. Metric names are frozen (`rotapool_runs_total`, `rotapool_resource_status`, ... -- see `rotapool.prometheus`). The `pool` label distinguishes pools; a second collector on the same registry collides on names, so pass `pools={"api_keys": keys, "proxies": proxies}` instead.
 
@@ -127,10 +143,13 @@ Without the extra, scrape `pool.stats()` into whatever client you already use --
 For push notifications, pass an `on_state_change` callback to the constructor:
 
 ```python
-pool = Pool(resources, on_state_change=log_resource_event)
+import logging
+from rotapool import Pool, Resource
 
-def log_resource_event(resource_id: str, old: str, new: str) -> None:
-    logging.info("rotapool: %s %s -> %s", resource_id, old, new)
+def log_resource_event(resource_id: str, old: str, new: str, seq: int) -> None:
+    logging.info("rotapool event %d %s %s -> %s", seq, resource_id, old, new)
+
+pool = Pool([Resource("primary", "server A")], on_state_change=log_resource_event)
 ```
 
 It is called at the moment a resource's health status changes:
@@ -144,4 +163,4 @@ It is not called for `add()` / `remove()` (membership, not a status transition),
 
 ## Cancellation Discrimination
 
-The framework checks the caller task's `Task.cancelling()` count to detect external cancellation, such as client disconnect or shutdown. Sibling cancellation targets the operation handle, leaving the caller task's count unchanged. External cancellation propagates even when a sibling cancels the operation in the same event-loop turn. The usage status identifies sibling cancellation for retry; a `CancelledError` raised by the operation itself propagates. Requires Python 3.11+.
+The pool checks the caller task's `Task.cancelling()` count. External cancellation propagates even if a sibling cancels the operation in the same event-loop turn. Only an operation handle that accepts the pool's cancellation request counts toward `sibling_cancels` and qualifies for a sibling retry. A plain awaitable, a completed Future or a task already being cancelled is skipped. An independent `CancelledError` propagates to the caller.

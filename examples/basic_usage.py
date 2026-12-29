@@ -4,9 +4,8 @@
 
     python examples/basic_usage.py
 
-The markdown snippets in the README and usage guide are the annotated API
-shape (they assume httpx and a live URL). This file is the same two entry
-points, runnable as a script, with a fake upstream.
+This script uses a fake upstream to demonstrate both entry points without
+the HTTP client used in the usage guide.
 """
 
 from __future__ import annotations

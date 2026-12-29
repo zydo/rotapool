@@ -1,0 +1,48 @@
+scenarios:
+  - id: primary_recovers_after_failover
+    pool:
+      strategy: primary_backup
+      resources:
+        - id: primary
+        - id: backup
+      cooldown_table: [5, 30]
+    script:
+      - {run: first, attempt: 1, resource: primary, signal: cooldown}
+    steps:
+      - {action: run, id: first}
+      - {action: advance, seconds: 5}
+      - {action: spawn, id: recovered}
+      - {action: await, id: recovered}
+      - {action: snapshot_acquired}
+    expect:
+      acquired: [primary]
+      calls:
+        - {id: first, outcome: ok}
+        - {id: recovered, outcome: ok}
+      resources:
+        primary: {status: healthy, consecutive_cooldown: 0}
+      pool: {attempts: 3, successes: 2, cooldowns: 1, in_flight: 0}
+
+  - id: replacement_waits_for_draining_usage
+    pool:
+      resources:
+        - {id: worker, max_in_flight: 1}
+      cooldown_table: [5]
+    script:
+      - {run: old, attempt: 1, resource: worker, hold: true, signal: disable}
+    steps:
+      - {action: spawn, id: old, hold: true}
+      - {action: remove, resource: worker}
+      - {action: add, resource: worker, max_in_flight: 1}
+      - {action: run, id: busy}
+      - {action: release, id: old}
+      - {action: await, id: old}
+      - {action: run, id: new}
+    expect:
+      calls:
+        - {id: old, outcome: exhausted}
+        - {id: busy, outcome: exhausted}
+        - {id: new, outcome: ok}
+      resources:
+        worker: {status: healthy, in_flight: 0}
+      pool: {attempts: 2, disables: 0, runs_exhausted: 2, runs_ok: 1}

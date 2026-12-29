@@ -30,6 +30,8 @@ from rotapool.prometheus import (
     PoolCollector,
 )
 
+from .operations import Ops
+
 
 def _res(n: int, **kw: object) -> list[Resource[str]]:
     return [
@@ -107,7 +109,7 @@ class TestPoolCollector:
         finally:
             REGISTRY.unregister(collector)
 
-    async def test_gauges_and_run_ok(self) -> None:
+    async def test_gauges_and_run_ok(self, ops: Ops) -> None:
         pool = Pool(
             resources=[
                 Resource(resource_id="r0", value="v0", max_in_flight=4),
@@ -118,7 +120,7 @@ class TestPoolCollector:
         async def ok(r: Resource[str]) -> str:
             return r.value
 
-        assert await pool.run(ok) == "v0"
+        assert await pool.run(ops.op(ok)) == "v0"
         registry = _registered((pool, "api_keys"))
 
         assert _sample(registry, RUNS_TOTAL, {"pool": "api_keys", "outcome": "ok"}) == 1
@@ -185,7 +187,24 @@ class TestPoolCollector:
             == 0
         )
 
-    async def test_cooldown_and_remove_keeps_pool_counter(self) -> None:
+    async def test_probe_keeps_configured_limit_in_scrapes(self, ops: Ops) -> None:
+        pool = Pool(_res(1, max_in_flight=4), probe_on_recovery=True)
+        registry = _registered((pool, "keys"))
+        labels = {"pool": "keys"}
+        resource_labels = {**labels, "resource_id": "r0"}
+        with pytest.raises(PoolExhausted):
+            await pool.run(ops.raising(lambda: CooldownResource(0)))
+
+        async def probe(_: Resource[str]) -> None:
+            assert _sample(registry, ELIGIBLE, labels) == 0
+            assert _sample(registry, SATURATED, labels) == 1
+            assert _sample(registry, RESOURCE_MAX_IN_FLIGHT, resource_labels) == 4
+
+        await pool.run(ops.op(probe))
+        assert _sample(registry, ELIGIBLE, labels) == 1
+        assert _sample(registry, SATURATED, labels) == 0
+
+    async def test_cooldown_and_remove_keeps_pool_counter(self, ops: Ops) -> None:
         pool = Pool(
             resources=_res(2),
             cooldown_table=(30.0, 60.0),
@@ -195,7 +214,7 @@ class TestPoolCollector:
             raise CooldownResource(reason="hot")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cool, max_attempts=1)
+            await pool.run(ops.op(cool), max_attempts=1)
 
         registry = CollectorRegistry()
         collector = PoolCollector(pool, pool_name="keys")
@@ -244,14 +263,14 @@ class TestPoolCollector:
             is None
         )
 
-    async def test_two_pools_one_collector(self) -> None:
+    async def test_two_pools_one_collector(self, ops: Ops) -> None:
         a = Pool(resources=_res(1))
         b = Pool(resources=_res(1))
 
         async def ok(r: Resource[str]) -> str:
             return r.value
 
-        await a.run(ok)
+        await a.run(ops.op(ok))
         registry = _registered((a, "alpha"), (b, "beta"))
         assert _sample(registry, RUNS_TOTAL, {"pool": "alpha", "outcome": "ok"}) == 1
         assert _sample(registry, RUNS_TOTAL, {"pool": "beta", "outcome": "ok"}) == 0

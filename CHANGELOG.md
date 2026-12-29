@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Check the deadline on every acquisition, including cooldown wakeups.
+- Preserve schedule changes when multiple callers wait for cooldowns.
+- Retry and count sibling cancellations only when an operation handle
+  accepts the pool's cancellation request.
+- Keep recovery probes active until a post-cooldown attempt succeeds.
+  `ResourceStats.probing` and `effective_max_in_flight` explain eligibility
+  while the configured limit remains visible.
+- Share capacity and health notifications across pools using the same
+  `Resource` instance on one event loop.
+- Clarify replay prevention, hook signatures and collector registration.
+- Run the same operation tests and conformance scenarios for coroutines,
+  plain awaitables and Futures.
+
 ## [0.7.0] - 2026-12-24
 
 ### Changed

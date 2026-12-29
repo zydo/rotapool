@@ -25,11 +25,12 @@ healthy, cool down temporarily, or be disabled.
 > npx skills add zydo/skills --skill agent-readable
 > ```
 
-rotapool provides **at-least-once** execution semantics. When a usage signals
-cooldown or disable, younger in-flight usages on the same resource are
-cancelled and retried elsewhere; those cancelled operations MAY already have
-reached the backend. Operations MUST be idempotent, or you MUST construct the
-pool with `cancel_siblings=False`.
+**Retries can repeat side effects.** A cancelled operation may already have
+reached the backend. Use the same upstream idempotency key across attempts
+when retrying writes. For operations that must run at most once per call,
+use `Pool(resources, cancel_siblings=False, max_attempts=1)` and keep that
+attempt limit on each call. Disabling sibling cancellation alone still
+allows the operation that raised a retry signal to run again.
 
 ## What it is not
 
@@ -92,6 +93,7 @@ attempts. See the [usage guide](docs/usage.md) and [runnable examples](examples/
 ## Core Concepts
 
 - Each `Pool` owns a set of `Resource[T]` objects. `T` can be a bearer token, proxy URL, browser session, GPU worker, client object, or any other value.
+- For exclusive access, put the backend in one pool with `max_in_flight=1`. See [sharing resources](docs/behavior.md#sharing-resources) for limits across pools.
 - Each `run()` attempt receives one selected `Resource`.
 - Raising `CooldownResource` marks that resource temporarily unavailable and retries elsewhere when possible.
 - Raising `DisableResource` removes that resource from selection until `enable()` is called.

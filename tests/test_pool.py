@@ -16,10 +16,8 @@ Tests that do not exercise an operation (construction/strategy validation, the
 non-awaitable TypeError, and the self-contained multi-shape ``use()`` test) are not
 parametrized and run once.
 
-E1 and E5 are the documented inversions: with no ``.cancel()`` handle the awaitable
-shape cannot cancel an in-flight usage, so the would-be cancel target runs to natural
-completion instead. Those two tests branch on ``ops.shape`` for both the operation
-construction and the assertions.
+Plain awaitables cannot be cancelled by a sibling. The corresponding tests
+verify natural completion and zero sibling cancellations for that shape.
 """
 
 from __future__ import annotations
@@ -30,8 +28,8 @@ import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine, Generator
-from typing import Any, Generic, TypeVar, cast
+from collections.abc import Callable
+from typing import Any, cast
 
 import pytest
 
@@ -46,6 +44,8 @@ from rotapool import (
     RetryOperation,
 )
 from rotapool.models import RESOURCE_STATUSES, Usage
+
+from .operations import Operation, Ops, PlainAwaitable
 
 FAST_TABLE = (0.05, 0.10, 0.15, 0.20)
 
@@ -89,130 +89,8 @@ class _VirtualClock:
             raise
 
 
-_T = TypeVar("_T")
-
-# Strong-ref set so the body tasks driving futures are not GC'd before they resolve.
-# `_spawn` registers a task here and removes it on completion.
-_BG_TASKS: set[asyncio.Task[Any]] = set()
-
-
-def _spawn(coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
-    task = asyncio.create_task(coro)
-    _BG_TASKS.add(task)
-    task.add_done_callback(_BG_TASKS.discard)
-    return task
-
-
-class _Aw(Generic[_T]):
-    """Minimal awaitable wrapping a coroutine, without a `.cancel()` handle.
-
-    The framework awaits this directly and has no way to cancel it -- by design,
-    so the awaitable shape tests the best-effort branch of cancellation.
-    """
-
-    def __init__(self, coro: Coroutine[Any, Any, _T]) -> None:
-        self._coro = coro
-
-    def __await__(self) -> Generator[Any, Any, _T]:
-        return self._coro.__await__()
-
-
-def _coro_to_future(coro: Coroutine[Any, Any, _T]) -> asyncio.Future[_T]:
-    """Drive `coro` in a background task that resolves a fresh Future.
-
-    Decoupling the body from the Future mirrors real Future-returning APIs: when the
-    framework cancels the Future via `.cancel()`, the body keeps running but its result
-    is dropped (the `fut.done()` guards no-op on an already-cancelled Future).
-    """
-    fut: asyncio.Future[_T] = asyncio.get_event_loop().create_future()
-
-    async def _drive() -> None:
-        try:
-            result = await coro
-        except Exception as exc:
-            if not fut.done():
-                fut.set_exception(exc)
-        else:
-            if not fut.done():
-                fut.set_result(result)
-
-    _spawn(_drive())
-    return fut
-
-
-Operation = Callable[[Resource[str]], Awaitable[_T]]
-OpBody = Callable[[Resource[str]], Coroutine[Any, Any, _T]]
-
-
-class Ops:
-    """Builds operations of one shape (coroutine / awaitable / future) from a body."""
-
-    def __init__(self, shape: str) -> None:
-        self.shape = shape
-
-    def op(self, body: OpBody[_T]) -> Operation[_T]:
-        """Wrap an ``async def`` body into the shape-appropriate operation callable."""
-        if self.shape == "coroutine":
-
-            def _coro_op(r: Resource[str]) -> Awaitable[_T]:
-                return body(r)
-
-            return _coro_op
-
-        if self.shape == "awaitable":
-
-            def _aw_op(r: Resource[str]) -> Awaitable[_T]:
-                return _Aw(body(r))
-
-            return _aw_op
-
-        def _fut_op(r: Resource[str]) -> Awaitable[_T]:
-            return _coro_to_future(body(r))
-
-        return _fut_op
-
-    def identity(self) -> Operation[str]:
-        """Operation that returns ``resource.value``."""
-
-        async def body(r: Resource[str]) -> str:  # NOSONAR
-            return r.value
-
-        return self.op(body)
-
-    def raising(self, make_exc: Callable[[], BaseException]) -> Operation[Any]:
-        """Operation that raises a fresh exception from ``make_exc`` each call."""
-
-        async def body(_: Resource[str]) -> Any:
-            raise make_exc()
-
-        return self.op(body)
-
-    def never(self) -> Operation[Any]:
-        """Operation that blocks until cancelled (or the outer run() is cancelled)."""
-        if self.shape == "future":
-
-            def _bare_future(_: Resource[str]) -> Awaitable[Any]:
-                return asyncio.get_event_loop().create_future()
-
-            return _bare_future
-
-        async def body(_: Resource[str]) -> Any:
-            await asyncio.Event().wait()
-
-        return self.op(body)
-
-
 def _res(n: int, **kw: Any) -> list[Resource[str]]:
     return [Resource(resource_id=f"r{i}", value=f"v{i}", **kw) for i in range(n)]
-
-
-async def _never(_: Resource[str]) -> Any:
-    await asyncio.Event().wait()
-
-
-@pytest.fixture(params=["coroutine", "awaitable", "future"])
-def ops(request: pytest.FixtureRequest) -> Ops:
-    return Ops(cast(str, request.param))
 
 
 # ===================================================================
@@ -395,7 +273,7 @@ class TestRetry:
 
         assert sum(tally.values()) >= 1
 
-    async def test_b6_retry_operation_does_not_cool(self) -> None:
+    async def test_b6_retry_operation_does_not_cool(self, ops: Ops) -> None:
         pool = Pool(resources=_res(3), max_attempts=3, cooldown_table=FAST_TABLE)
         n = {"i": 0}
 
@@ -405,7 +283,7 @@ class TestRetry:
                 raise RetryOperation(reason="timeout")
             return r.value
 
-        assert await pool.run(op, retry_delay=0) in {"v0", "v1", "v2"}
+        assert await pool.run(ops.op(op), retry_delay=0) in {"v0", "v1", "v2"}
         snap = pool.snapshot()["r0"]
         assert snap["status"] == "healthy"
         assert snap["consecutive_cooldown"] == 0
@@ -413,19 +291,19 @@ class TestRetry:
         assert pool.stats().cooldowns == 0
         assert n["i"] == 3
 
-    async def test_b7_retry_operation_exhausts(self) -> None:
+    async def test_b7_retry_operation_exhausts(self, ops: Ops) -> None:
         pool = Pool(resources=_res(3), max_attempts=3, cooldown_table=FAST_TABLE)
 
         async def op(_: Resource[str]) -> str:
             raise RetryOperation(reason="timeout")
 
         with pytest.raises(PoolExhausted) as ei:
-            await pool.run(op, retry_delay=0)
+            await pool.run(ops.op(op), retry_delay=0)
         assert "RetryOperation" in repr(ei.value)
         assert pool.stats().retries == 3
         assert all(row["status"] == "healthy" for row in pool.snapshot().values())
 
-    async def test_b8_timeout_error_still_no_retry(self) -> None:
+    async def test_b8_timeout_error_still_no_retry(self, ops: Ops) -> None:
         pool = Pool(resources=_res(2), max_attempts=3, cooldown_table=FAST_TABLE)
         seen: list[str] = []
 
@@ -434,7 +312,7 @@ class TestRetry:
             raise TimeoutError("proxy dead")
 
         with pytest.raises(TimeoutError):
-            await pool.run(op, retry_delay=0)
+            await pool.run(ops.op(op), retry_delay=0)
         assert seen == ["r0"]
         assert pool.stats().retries == 0
         assert pool.stats().runs_error == 1
@@ -547,7 +425,7 @@ class TestCooldown:
         assert result == "v0"
         assert pool.snapshot()["r0"]["status"] == "healthy"
 
-    async def test_c6_short_explicit_cooldown_does_not_shorten(self) -> None:
+    async def test_c6_short_explicit_cooldown_does_not_shorten(self, ops: Ops) -> None:
         """An explicit cooldown is a floor. A short Retry-After from an older
         in-flight usage must not pull an already-longer cooldown forward."""
         clock = _VirtualClock()
@@ -563,10 +441,10 @@ class TestCooldown:
         async def younger(_: Resource[str]) -> str:
             raise CooldownResource(cooldown_seconds=30.0)
 
-        older_t = asyncio.create_task(pool.run(older))
+        older_t = asyncio.create_task(pool.run(ops.op(older)))
         await asyncio.sleep(0)
         with pytest.raises(PoolExhausted):
-            await pool.run(younger)
+            await pool.run(ops.op(younger))
         assert pool.snapshot()["r0"]["cooldown_seconds_remaining"] == pytest.approx(
             30.0
         )
@@ -824,7 +702,7 @@ class TestCancellation:
                 await asyncio.Event().wait()
             return r.value
 
-        trigger_task = asyncio.create_task(pool.run(trigger, max_attempts=1))
+        trigger_task = asyncio.create_task(pool.run(ops.op(trigger), max_attempts=1))
         # Ensure the trigger is older than the usage it will cancel.
         await asyncio.sleep(0)
         waiter = asyncio.create_task(pool.run(ops.op(operation), retry_delay=0))
@@ -992,6 +870,7 @@ class TestCancellation:
             resource_id="r0",
             acquired_at=same_time,
             acquisition_order=3,
+            task=asyncio.get_running_loop().create_future(),
         )
         pool._usages.update({u.usage_id: u for u in (older, failed, younger)})  # pyright: ignore[reportPrivateUsage] # NOSONAR
         pool._inflight_by_resource["r0"] = {
@@ -1004,23 +883,25 @@ class TestCancellation:
             to_cancel = pool._collect_younger_usages_locked(failed)  # pyright: ignore[reportPrivateUsage] # NOSONAR
 
         assert to_cancel == [younger]
+        assert younger.status == "in_flight"
+        pool._cancel_tasks(to_cancel)
         assert older.status == "in_flight"
         assert failed.status == "in_flight"
-        assert younger.status == "cancelled"
+        assert younger.task is not None and younger.task.cancelled()
+        assert pool._usages["younger"].status == "cancelled"
 
     async def test_e7_external_cancel_propagates_for_uncancellable_awaitable(
         self,
+        ops: Ops,
     ) -> None:
-        """Awaitable shape only: a sibling cooldown marks the usage 'cancelled' but
-        has no handle to actually cancel it. A subsequent CancelledError can therefore
-        only be external (caller cancellation) and must propagate, not be swallowed
-        as an internal retry.
+        """A plain awaitable has no sibling cancellation handle. A subsequent
+        caller cancellation must propagate.
         """
         pool = Pool(resources=_res(1), max_attempts=3, cooldown_table=FAST_TABLE)
 
         trigger_started = asyncio.Event()
         waiter_started = asyncio.Event()
-        release = asyncio.Event()  # never set; waiter blocks until cancelled
+        release = asyncio.Event()  # lets the independent Future driver finish
 
         async def trigger_body(_: Resource[str]) -> Any:
             trigger_started.set()
@@ -1032,25 +913,28 @@ class TestCancellation:
             await release.wait()
             return "never"
 
-        def waiter_op(r: Resource[str]) -> Awaitable[str]:
-            return _Aw(waiter_body(r))
-
-        trigger_task = asyncio.create_task(pool.run(trigger_body))
+        trigger_task = asyncio.create_task(pool.run(ops.op(trigger_body)))
         await trigger_started.wait()
-        waiter_task = asyncio.create_task(pool.run(waiter_op))
+        waiter_task = asyncio.create_task(pool.run(ops.op(waiter_body)))
         await waiter_started.wait()
 
-        # Trigger's cooldown marks the younger waiter 'cancelled' (cancel no-ops).
+        # The trigger's cooldown leaves the plain awaitable running.
         with pytest.raises(PoolExhausted):
             await trigger_task
-
-        waiter_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiter_task
+        if ops.shape == "awaitable":
+            assert pool.stats().sibling_cancels == 0
+            waiter_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter_task
+        else:
+            assert pool.stats().sibling_cancels == 1
+            with pytest.raises(PoolExhausted, match="CooldownResource"):
+                await waiter_task
+        release.set()
 
         assert pool.snapshot()["r0"]["in_flight"] == 0
 
-    async def test_e9_cancel_siblings_false_younger_completes(self) -> None:
+    async def test_e9_cancel_siblings_false_younger_completes(self, ops: Ops) -> None:
         """cancel_siblings=False: younger in-flight usage is not cancelled and
         returns success to its own caller (SPEC CANCEL-07).
         """
@@ -1074,9 +958,9 @@ class TestCancellation:
             await younger_hold.wait()
             return r.value
 
-        older_t = asyncio.create_task(pool.run(older_body))
+        older_t = asyncio.create_task(pool.run(ops.op(older_body)))
         await asyncio.sleep(0)
-        younger_t = asyncio.create_task(pool.run(younger_body))
+        younger_t = asyncio.create_task(pool.run(ops.op(younger_body)))
         await younger_started.wait()
         assert pool.snapshot()["r0"]["in_flight"] == 2
 
@@ -1089,7 +973,9 @@ class TestCancellation:
         assert pool.stats().runs_ok == 1
         assert pool.stats().runs_exhausted == 1
 
-    async def test_e10_internal_cancel_exhausted_last_error_is_signal(self) -> None:
+    async def test_e10_internal_cancel_exhausted_last_error_is_signal(
+        self, ops: Ops
+    ) -> None:
         """SPEC CANCEL-03: when sibling cancel consumes the last attempt, the
         PoolExhausted message carries a cooldown/disable signal, not CancelledError.
         """
@@ -1100,6 +986,7 @@ class TestCancellation:
         )
         older_hold = asyncio.Event()
         younger_started = asyncio.Event()
+        finish = asyncio.Event()
 
         async def older_body(_: Resource[str]) -> str:
             await older_hold.wait()
@@ -1107,22 +994,26 @@ class TestCancellation:
 
         async def younger_body(_: Resource[str]) -> str:
             younger_started.set()
-            await asyncio.Event().wait()
-            return "never"
+            await finish.wait()
+            return "finished"
 
-        older_t = asyncio.create_task(pool.run(older_body))
+        older_t = asyncio.create_task(pool.run(ops.op(older_body)))
         await asyncio.sleep(0)
-        younger_t = asyncio.create_task(pool.run(younger_body))
+        younger_t = asyncio.create_task(pool.run(ops.op(younger_body)))
         await younger_started.wait()
         older_hold.set()
         with pytest.raises(PoolExhausted) as ei:
             await older_t
+        finish.set()
+        assert "CancelledError" not in repr(ei.value)
+        if ops.shape == "awaitable":
+            assert await younger_t == "finished"
+            return
         with pytest.raises(PoolExhausted) as ey:
             await younger_t
         assert "CancelledError" not in repr(ey.value)
         assert "cancelled by a sibling" in repr(ey.value)
         assert "CooldownResource" in repr(ey.value)
-        assert "CancelledError" not in repr(ei.value)
 
 
 # ===================================================================
@@ -1201,7 +1092,7 @@ class TestOperationShape:
         assert snap["in_flight"] == 0
 
     async def test_g3_use_accepts_sync_and_async(self) -> None:
-        """@use works with async def, sync returning coroutine, sync returning Future."""
+        """@use accepts async def and synchronous factories for all three shapes."""
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
 
         @pool.use()
@@ -1224,6 +1115,7 @@ class TestOperationShape:
         assert await op_async() == "async-v0"
         assert await op_sync_coro() == "coro-v0"
         assert await op_sync_future() == "future-v0"
+        assert await pool.use()(lambda r: PlainAwaitable(_helper(r)))() == "coro-v0"
 
 
 # ===================================================================
@@ -1283,7 +1175,7 @@ class TestAPI:
         assert captured_rids
         assert all(rid == "req-xyz" for rid in captured_rids)
 
-    async def test_h5_snapshot_schema(self) -> None:
+    async def test_h5_snapshot_schema(self, ops: Ops) -> None:
         """snapshot() returns the documented keys and types."""
         pool = Pool(resources=_res(1, max_in_flight=2), cooldown_table=FAST_TABLE)
 
@@ -1307,18 +1199,19 @@ class TestAPI:
             raise CooldownResource(reason="hot")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cool, max_attempts=1)
+            await pool.run(ops.op(cool), max_attempts=1)
 
         snap = pool.snapshot()
         assert snap["r0"]["status"] == "cooling_down"
         assert snap["r0"]["cooldown_seconds_remaining"] > 0
 
-    async def test_h6_use_forwards_args(self) -> None:
+    async def test_h6_use_forwards_args(self, ops: Ops) -> None:
         """@use passes positional and keyword args through."""
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
         captured: dict[str, Any] = {}
 
         @pool.use()
+        @ops.op
         async def op(r: Resource[str], x: int, y: int, *, opt: int = 1) -> str:
             captured.update(x=x, y=y, opt=opt, rid=r.resource_id)
             return r.value
@@ -1381,7 +1274,7 @@ class TestAPI:
         with pytest.raises(ValueError, match="does not match resource_id"):
             Pool(resources={"alias": Resource(resource_id="real", value="v")})
 
-    async def test_h10_run_rejects_bad_max_attempts(self) -> None:
+    async def test_h10_run_rejects_bad_max_attempts(self, ops: Ops) -> None:
         """Per-call max_attempts < 1 (or NaN) → ValueError before any attempt."""
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
 
@@ -1389,11 +1282,11 @@ class TestAPI:
             return r.value
 
         with pytest.raises(ValueError, match="max_attempts must be >= 1"):
-            await pool.run(op, max_attempts=0)
+            await pool.run(ops.op(op), max_attempts=0)
         with pytest.raises(ValueError, match="max_attempts must be >= 1"):
-            await pool.run(op, max_attempts=float("nan"))  # type: ignore[arg-type]
+            await pool.run(ops.op(op), max_attempts=float("nan"))  # type: ignore[arg-type]
 
-    async def test_h13_run_rejects_negative_retry_delay(self) -> None:
+    async def test_h13_run_rejects_negative_retry_delay(self, ops: Ops) -> None:
         """Per-call retry_delay < 0 or NaN → ValueError before any attempt. NaN
         would otherwise blow up mid-retry inside asyncio.sleep( nan )."""
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
@@ -1402,11 +1295,11 @@ class TestAPI:
             return r.value
 
         with pytest.raises(ValueError, match="retry_delay must be >= 0"):
-            await pool.run(op, retry_delay=-0.1)
+            await pool.run(ops.op(op), retry_delay=-0.1)
         with pytest.raises(ValueError, match="retry_delay must be >= 0"):
-            await pool.run(op, retry_delay=float("nan"))
+            await pool.run(ops.op(op), retry_delay=float("nan"))
 
-    async def test_h14_works_without_agent_readable(self) -> None:
+    async def test_h14_works_without_agent_readable(self, ops: Ops) -> None:
         """agent-readable is optional: with its import blocked, the module falls
         back to the no-op mixin and the pool still runs operations end to end."""
         import importlib
@@ -1430,7 +1323,7 @@ class TestAPI:
             async def op(r: Resource[str]) -> str:  # NOSONAR
                 return r.value
 
-            assert await pool.run(op) == "v0"
+            assert await pool.run(ops.op(op)) == "v0"
         finally:
             if saved is None:
                 sys.modules.pop("agent_readable", None)
@@ -1439,7 +1332,7 @@ class TestAPI:
             importlib.reload(pool_module)
 
     async def test_h15_retry_delay_is_jittered(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, ops: Ops, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The inter-attempt pause is retry_delay * uniform(0.5, 1.5), so concurrent
         callers failing at the same moment don't retry in lockstep."""
@@ -1465,13 +1358,15 @@ class TestAPI:
             raise CooldownResource(reason="busy")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(op, retry_delay=0.2)
+            await pool.run(ops.op(op), retry_delay=0.2)
 
         # One sleep between the two attempts; no sleep after the final attempt.
         assert uniform_args == [(0.5, 1.5)]
         assert sleeps == [pytest.approx(0.2 * 1.5)]
 
-    async def test_h18_snapshot_reports_expired_cooldown_as_healthy(self) -> None:
+    async def test_h18_snapshot_reports_expired_cooldown_as_healthy(
+        self, ops: Ops
+    ) -> None:
         """An expired cooldown reads as healthy in snapshot() even though the stored
         status only flips lazily on the next _acquire. Snapshot stays read-only."""
         pool = Pool(resources=_res(1), cooldown_table=(0.01,))
@@ -1480,7 +1375,7 @@ class TestAPI:
             raise CooldownResource(reason="busy")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(op, retry_delay=0)
+            await pool.run(ops.op(op), retry_delay=0)
 
         assert pool.snapshot()["r0"]["status"] == "cooling_down"
 
@@ -1525,7 +1420,7 @@ class TestAPI:
         CooldownResource(cooldown_seconds=0.0)
         CooldownResource(cooldown_seconds=None)
 
-    async def test_h21_run_rejects_non_finite_deadline(self) -> None:
+    async def test_h21_run_rejects_non_finite_deadline(self, ops: Ops) -> None:
         """NaN/inf deadline → ValueError before any attempt. Comparisons against
         non-finite values never fire, so they would silently disable the deadline."""
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
@@ -1535,7 +1430,7 @@ class TestAPI:
 
         for bad in (float("nan"), float("inf"), float("-inf")):
             with pytest.raises(ValueError, match="deadline must be a finite"):
-                await pool.run(op, deadline=bad)
+                await pool.run(ops.op(op), deadline=bad)
 
 
 # ===================================================================
@@ -1687,7 +1582,7 @@ class TestWaitForCooldown:
             await waiter
         assert time.monotonic() - start < 1.0
 
-    async def test_i8_cooldown_apply_wakes_waiter_to_recompute(self) -> None:
+    async def test_i8_cooldown_apply_wakes_waiter_to_recompute(self, ops: Ops) -> None:
         """SPEC RETRY-09: applying a cooldown wakes waiters so they recompute
         expiry instead of sleeping out a stale plan. After an extension, advancing
         only the original duration must not let the waiter succeed.
@@ -1709,12 +1604,12 @@ class TestWaitForCooldown:
         async def ident(r: Resource[str]) -> str:
             return r.value
 
-        older = asyncio.create_task(pool.run(older_body))
+        older = asyncio.create_task(pool.run(ops.op(older_body)))
         await asyncio.sleep(0)
         with pytest.raises(PoolExhausted):
-            await pool.run(short_cool)
+            await pool.run(ops.op(short_cool))
         waiter = asyncio.create_task(
-            pool.run(ident, wait_for_cooldown=True, retry_delay=0)
+            pool.run(ops.op(ident), wait_for_cooldown=True, retry_delay=0)
         )
         for _ in range(100):
             if clock.n_sleepers:
@@ -1739,7 +1634,9 @@ class TestWaitForCooldown:
         await pool.enable("r0")
         assert await waiter == "v0"
 
-    async def test_i9_wait_mode_does_not_clamp_budget_to_pool_size(self) -> None:
+    async def test_i9_wait_mode_does_not_clamp_budget_to_pool_size(
+        self, ops: Ops
+    ) -> None:
         """wait_for_cooldown=True: budget is max_attempts, not min(max_attempts, n)."""
         pool = Pool(
             resources=_res(1),
@@ -1754,7 +1651,7 @@ class TestWaitForCooldown:
                 raise CooldownResource(cooldown_seconds=0.05)
             return r.value
 
-        assert await pool.run(op, wait_for_cooldown=True, retry_delay=0) == "v0"
+        assert await pool.run(ops.op(op), wait_for_cooldown=True, retry_delay=0) == "v0"
         assert n["i"] == 2
 
         n2 = {"i": 0}
@@ -1765,11 +1662,11 @@ class TestWaitForCooldown:
 
         with pytest.raises(PoolExhausted):
             await pool.run(
-                op_fail, wait_for_cooldown=False, retry_delay=0, max_attempts=3
+                ops.op(op_fail), wait_for_cooldown=False, retry_delay=0, max_attempts=3
             )
         assert n2["i"] == 1
 
-    async def test_i10_probe_on_recovery_limits_to_one(self) -> None:
+    async def test_i10_probe_on_recovery_limits_to_one(self, ops: Ops) -> None:
         clock = _VirtualClock()
         pool = Pool(
             resources=[
@@ -1788,7 +1685,7 @@ class TestWaitForCooldown:
             raise CooldownResource(cooldown_seconds=5.0)
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cool, max_attempts=1)
+            await pool.run(ops.op(cool), max_attempts=1)
         clock.advance(5)
         hold = asyncio.Event()
         hits: list[str] = []
@@ -1799,7 +1696,8 @@ class TestWaitForCooldown:
             return r.value
 
         tasks = [
-            asyncio.create_task(pool.run(hold_body, retry_delay=0)) for _ in range(10)
+            asyncio.create_task(pool.run(ops.op(hold_body), retry_delay=0))
+            for _ in range(10)
         ]
         for _ in range(200):
             await asyncio.sleep(0)
@@ -1820,7 +1718,8 @@ class TestWaitForCooldown:
             return r.value
 
         tasks = [
-            asyncio.create_task(pool.run(hold2_body, retry_delay=0)) for _ in range(10)
+            asyncio.create_task(pool.run(ops.op(hold2_body), retry_delay=0))
+            for _ in range(10)
         ]
         for _ in range(200):
             await asyncio.sleep(0)
@@ -1830,10 +1729,8 @@ class TestWaitForCooldown:
         hold2.set()
         await asyncio.gather(*tasks)
 
-    async def test_i11_wake_acquires_inside_the_cooldown_loop(self) -> None:
-        """After sleeping toward the expiry, the retry _inside_
-        _acquire_after_cooldown succeeds on its own -- no admin nudge, no
-        bounce back to the outer attempt loop."""
+    async def test_i11_wake_acquires_inside_the_cooldown_loop(self, ops: Ops) -> None:
+        """An expiry alone wakes the waiter without consuming an extra attempt."""
         clock = _VirtualClock()
         pool = Pool(resources=_res(1), cooldown_table=(10.0,), max_attempts=3)
         pool._now = clock.now  # noqa: SLF001
@@ -1848,7 +1745,7 @@ class TestWaitForCooldown:
             return r.value
 
         waiter = asyncio.create_task(
-            pool.run(op, wait_for_cooldown=True, retry_delay=0)
+            pool.run(ops.op(op), wait_for_cooldown=True, retry_delay=0)
         )
         for _ in range(100):
             if clock.n_sleepers:
@@ -1861,7 +1758,9 @@ class TestWaitForCooldown:
         assert await waiter == "v0"
         assert calls["n"] == 2
 
-    async def test_i12_cancelling_a_waiter_mid_sleep_cleans_up_timers(self) -> None:
+    async def test_i12_cancelling_a_waiter_mid_sleep_cleans_up_timers(
+        self, ops: Ops
+    ) -> None:
         """Cancelling run() while it is parked in the cooldown wait propagates
         CancelledError; the race's finally-branch cancels the still-pending
         sleep and pulse tasks."""
@@ -1874,10 +1773,10 @@ class TestWaitForCooldown:
             return r.value
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cooler, max_attempts=1)
+            await pool.run(ops.op(cooler), max_attempts=1)
 
         waiter = asyncio.create_task(
-            pool.run(ident, wait_for_cooldown=True, retry_delay=0)
+            pool.run(ops.op(ident), wait_for_cooldown=True, retry_delay=0)
         )
         for _ in range(50):
             await asyncio.sleep(0)
@@ -1889,7 +1788,7 @@ class TestWaitForCooldown:
         for _ in range(5):
             await asyncio.sleep(0)
 
-    async def test_i13_signal_disable_wakes_waiter(self) -> None:
+    async def test_i13_signal_disable_wakes_waiter(self, ops: Ops) -> None:
         """A DisableResource signal invalidates a cooldown wait the same way
         admin disable() does: the resource is no longer cooling, so sleeping
         out its old expiry cannot help."""
@@ -1909,12 +1808,12 @@ class TestWaitForCooldown:
         async def ident(r: Resource[str]) -> str:
             return r.value
 
-        older_t = asyncio.create_task(pool.run(older))
+        older_t = asyncio.create_task(pool.run(ops.op(older)))
         await asyncio.sleep(0)
         with pytest.raises(PoolExhausted):
-            await pool.run(cool)
+            await pool.run(ops.op(cool))
         waiter = asyncio.create_task(
-            pool.run(ident, wait_for_cooldown=True, retry_delay=0)
+            pool.run(ops.op(ident), wait_for_cooldown=True, retry_delay=0)
         )
         for _ in range(100):
             if clock.n_sleepers:
@@ -2161,7 +2060,7 @@ class TestRemove:
         release.set()
         assert await inflight == "v0"
 
-    async def test_l4_late_cooldown_signal_for_removed_resource(self) -> None:
+    async def test_l4_late_cooldown_signal_for_removed_resource(self, ops: Ops) -> None:
         """A CooldownResource raised by a drained usage of a removed resource
         updates nothing (the resource is gone) and does not crash the run."""
         pool = Pool(resources=_res(2), cooldown_table=FAST_TABLE)
@@ -2173,7 +2072,7 @@ class TestRemove:
                 raise CooldownResource(reason="late signal")
             return r.value
 
-        task = asyncio.create_task(pool.run(body, max_attempts=1))
+        task = asyncio.create_task(pool.run(ops.op(body), max_attempts=1))
         await asyncio.sleep(0.02)  # round_robin picks r0 first
         await pool.remove("r0")
         release.set()
@@ -2181,7 +2080,7 @@ class TestRemove:
         with pytest.raises(PoolExhausted):
             await task
         assert set(pool.snapshot()) == {"r1"}
-        assert await pool.run(body) == "v1"
+        assert await pool.run(ops.op(body)) == "v1"
 
     async def test_l5_remove_wakes_waiter(self, ops: Ops) -> None:
         """A waiter sleeping toward the removed resource's cooldown wakes,
@@ -2277,7 +2176,7 @@ class TestStateChangeHook:
 
         return events, hook
 
-    async def test_m1_cooldown_fires_transition(self) -> None:
+    async def test_m1_cooldown_fires_transition(self, ops: Ops) -> None:
         """CooldownResource → ("r0", "healthy", "cooling_down")."""
         events, hook = self._recorder()
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE, on_state_change=hook)
@@ -2286,10 +2185,10 @@ class TestStateChangeHook:
             raise CooldownResource(reason="busy")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cooler)
+            await pool.run(ops.op(cooler))
         assert events == [("r0", "healthy", "cooling_down")]
 
-    async def test_m2_escalation_fires_cooling_to_cooling(self) -> None:
+    async def test_m2_escalation_fires_cooling_to_cooling(self, ops: Ops) -> None:
         """A CooldownResource from an older usage landing while the resource is
         already cooling_down is an escalation: delivered with old == new."""
         events, hook = self._recorder()
@@ -2305,9 +2204,9 @@ class TestStateChangeHook:
             await younger_release.wait()
             raise CooldownResource(reason="younger usage fails first")
 
-        older_task = asyncio.create_task(pool.run(older))
+        older_task = asyncio.create_task(pool.run(ops.op(older)))
         await asyncio.sleep(0.02)
-        younger_task = asyncio.create_task(pool.run(younger))
+        younger_task = asyncio.create_task(pool.run(ops.op(younger)))
         await asyncio.sleep(0.02)
 
         younger_release.set()  # healthy -> cooling_down (older is not cancelled)
@@ -2323,7 +2222,7 @@ class TestStateChangeHook:
             ("r0", "cooling_down", "cooling_down"),
         ]
 
-    async def test_m3_disable_via_signal_and_admin(self) -> None:
+    async def test_m3_disable_via_signal_and_admin(self, ops: Ops) -> None:
         """DisableResource and admin disable() both fire any -> disabled; a
         second disable on the same resource fires nothing."""
         events, hook = self._recorder()
@@ -2333,7 +2232,7 @@ class TestStateChangeHook:
             raise DisableResource(reason="dead")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(breaker, max_attempts=1)  # r0 -> disabled
+            await pool.run(ops.op(breaker), max_attempts=1)  # r0 -> disabled
         await pool.disable("r1")  # admin: r1 -> disabled
         await pool.disable("r0")  # already disabled: no event
 
@@ -2342,7 +2241,7 @@ class TestStateChangeHook:
             ("r1", "healthy", "disabled"),
         ]
 
-    async def test_m4_enable_fires_and_is_idempotent(self) -> None:
+    async def test_m4_enable_fires_and_is_idempotent(self, ops: Ops) -> None:
         """enable() fires disabled/cooling_down -> healthy on each real flip;
         enabling a healthy resource fires nothing."""
         events, hook = self._recorder()
@@ -2356,7 +2255,7 @@ class TestStateChangeHook:
             raise CooldownResource(cooldown_seconds=5.0)
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cooler, max_attempts=1)
+            await pool.run(ops.op(cooler), max_attempts=1)
         await pool.enable("r0")  # cooling_down -> healthy
 
         assert events == [
@@ -2366,7 +2265,7 @@ class TestStateChangeHook:
             ("r0", "cooling_down", "healthy"),
         ]
 
-    async def test_m5_expiry_fires_at_selection(self) -> None:
+    async def test_m5_expiry_fires_at_selection(self, ops: Ops) -> None:
         """Lazy cooldown expiry fires cooling_down -> healthy inside _acquire."""
         events, hook = self._recorder()
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE, on_state_change=hook)
@@ -2375,20 +2274,20 @@ class TestStateChangeHook:
             raise CooldownResource(reason="busy")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cooler, max_attempts=1)
+            await pool.run(ops.op(cooler), max_attempts=1)
         await asyncio.sleep(FAST_TABLE[0] + 0.05)
 
         async def ok(r: Resource[str]) -> str:
             return r.value
 
-        assert await pool.run(ok) == "v0"
+        assert await pool.run(ops.op(ok)) == "v0"
         assert events == [
             ("r0", "healthy", "cooling_down"),
             ("r0", "cooling_down", "healthy"),
         ]
 
     async def test_m6_hook_exception_logged_and_swallowed(
-        self, caplog: pytest.LogCaptureFixture
+        self, ops: Ops, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A raising hook must not break the transition or the run loop."""
 
@@ -2406,7 +2305,7 @@ class TestStateChangeHook:
 
         with caplog.at_level(logging.ERROR, logger="rotapool.pool"):
             with pytest.raises(PoolExhausted):
-                await pool.run(cooler)
+                await pool.run(ops.op(cooler))
         assert any(
             "on_state_change callback failed" in record.getMessage()
             for record in caplog.records
@@ -2435,7 +2334,7 @@ class TestStateChangeHook:
 
         assert events == []
 
-    async def test_m9_hook_runs_outside_the_pool_lock(self) -> None:
+    async def test_m9_hook_runs_outside_the_pool_lock(self, ops: Ops) -> None:
         """SPEC OBS-04: the hook must not hold the pool lock."""
         seen_locked: list[bool] = []
 
@@ -2448,7 +2347,7 @@ class TestStateChangeHook:
             raise CooldownResource(reason="busy")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cooler, max_attempts=1)
+            await pool.run(ops.op(cooler), max_attempts=1)
         assert seen_locked == [False]
 
     async def test_m10_hook_seq_is_monotonic(self) -> None:
@@ -2475,7 +2374,9 @@ class TestStateChangeHook:
             await pool.disable("r0")
         assert events == [("r0", "healthy", "disabled")]
 
-    async def test_m12_uninspectable_hook_signature_assumes_legacy_arity(self) -> None:
+    async def test_m12_uninspectable_hook_signature_assumes_legacy_arity(
+        self, ops: Ops
+    ) -> None:
         """A hook whose signature inspect cannot read (a C builtin here) is
         treated as the legacy 3-arg form instead of crashing the flush."""
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE, on_state_change=max)
@@ -2485,7 +2386,7 @@ class TestStateChangeHook:
 
         with pytest.warns(DeprecationWarning, match="fourth seq"):
             with pytest.raises(PoolExhausted):
-                await pool.run(cooler, max_attempts=1)
+                await pool.run(ops.op(cooler), max_attempts=1)
 
         assert pool._hook_nparams == 3  # noqa: SLF001
 
@@ -2570,7 +2471,7 @@ class TestStats:
         cap = unlimited.stats().resources["r0"].max_in_flight_gauge
         assert cap == float("inf")
 
-    async def test_n2_gauges_match_snapshot(self) -> None:
+    async def test_n2_gauges_match_snapshot(self, ops: Ops) -> None:
         """stats() resource gauges agree with snapshot(), minus last_acquired_at."""
         pool = Pool(resources=_res(1, max_in_flight=2), cooldown_table=FAST_TABLE)
 
@@ -2578,7 +2479,7 @@ class TestStats:
             raise CooldownResource(reason="hot")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cool, max_attempts=1)
+            await pool.run(ops.op(cool), max_attempts=1)
 
         snap = pool.snapshot()["r0"]
         rs = pool.stats().resources["r0"]
@@ -2589,14 +2490,14 @@ class TestStats:
         assert rs.cooldown_seconds_remaining > 0
         assert snap["cooldown_seconds_remaining"] > 0
 
-    async def test_n3_expired_cooldown_reports_healthy(self) -> None:
+    async def test_n3_expired_cooldown_reports_healthy(self, ops: Ops) -> None:
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
 
         async def cool(_: Resource[str]) -> None:
             raise CooldownResource(reason="hot")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cool, max_attempts=1)
+            await pool.run(ops.op(cool), max_attempts=1)
         await asyncio.sleep(FAST_TABLE[0] + 0.05)
 
         s = pool.stats()
@@ -2606,7 +2507,7 @@ class TestStats:
         assert s.by_status["cooling_down"] == 0
         assert s.eligible == 1
 
-    async def test_n4_eligible_and_saturated(self) -> None:
+    async def test_n4_eligible_and_saturated(self, ops: Ops) -> None:
         pool = Pool(
             resources=_res(1, max_in_flight=1),
             cooldown_table=FAST_TABLE,
@@ -2617,7 +2518,7 @@ class TestStats:
             await release.wait()
             return r.value
 
-        task = asyncio.create_task(pool.run(hold))
+        task = asyncio.create_task(pool.run(ops.op(hold)))
         await asyncio.sleep(0.05)
         try:
             s = pool.stats()
@@ -2647,14 +2548,14 @@ class TestStats:
         assert s.resources["r0"].successes == 1
         assert s.resources["r1"].acquires == 0
 
-    async def test_n6_exhausted_and_cooldown_counters(self) -> None:
+    async def test_n6_exhausted_and_cooldown_counters(self, ops: Ops) -> None:
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
 
         async def cool(_: Resource[str]) -> None:
             raise CooldownResource(reason="hot")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cool, max_attempts=1)
+            await pool.run(ops.op(cool), max_attempts=1)
 
         s = pool.stats()
         assert s.runs_exhausted == 1
@@ -2667,14 +2568,14 @@ class TestStats:
         assert s.by_status["cooling_down"] == 1
         assert s.eligible == 0
 
-    async def test_n7_business_error_is_runs_error_and_success(self) -> None:
+    async def test_n7_business_error_is_runs_error_and_success(self, ops: Ops) -> None:
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
 
         async def boom(_: Resource[str]) -> None:
             raise RuntimeError("business")
 
         with pytest.raises(RuntimeError, match="business"):
-            await pool.run(boom)
+            await pool.run(ops.op(boom))
 
         s = pool.stats()
         assert s.runs_error == 1
@@ -2683,9 +2584,9 @@ class TestStats:
         assert s.resources["r0"].successes == 1
         assert s.cooldowns == 0
 
-    async def test_n8_outer_cancel_is_runs_cancelled(self) -> None:
+    async def test_n8_outer_cancel_is_runs_cancelled(self, ops: Ops) -> None:
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
-        task = asyncio.create_task(pool.run(_never))
+        task = asyncio.create_task(pool.run(ops.never()))
         await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -2696,7 +2597,7 @@ class TestStats:
         assert s.attempts == 1
         assert s.successes == 0
 
-    async def test_n9_escalation_counts_each_cooldown(self) -> None:
+    async def test_n9_escalation_counts_each_cooldown(self, ops: Ops) -> None:
         """cooling_down -> cooling_down is still a cooldown event."""
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
         older_release = asyncio.Event()
@@ -2710,9 +2611,9 @@ class TestStats:
             await younger_release.wait()
             raise CooldownResource(reason="younger")
 
-        older_task = asyncio.create_task(pool.run(older, max_attempts=1))
+        older_task = asyncio.create_task(pool.run(ops.op(older), max_attempts=1))
         await asyncio.sleep(0.02)
-        younger_task = asyncio.create_task(pool.run(younger, max_attempts=1))
+        younger_task = asyncio.create_task(pool.run(ops.op(younger), max_attempts=1))
         await asyncio.sleep(0.02)
         younger_release.set()
         await asyncio.sleep(0.02)
@@ -2727,14 +2628,14 @@ class TestStats:
         assert s.resources["r0"].cooldowns == 2
         assert s.runs_exhausted == 2
 
-    async def test_n10_disable_signal_and_admin_idempotent(self) -> None:
+    async def test_n10_disable_signal_and_admin_idempotent(self, ops: Ops) -> None:
         pool = Pool(resources=_res(2), cooldown_table=FAST_TABLE)
 
         async def breaker(_: Resource[str]) -> None:
             raise DisableResource(reason="dead")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(breaker, max_attempts=1)
+            await pool.run(ops.op(breaker), max_attempts=1)
         await pool.disable("r1")
         await pool.disable("r0")  # already disabled
         await pool.disable("r1")  # already disabled
@@ -2746,93 +2647,66 @@ class TestStats:
         assert s.by_status["disabled"] == 2
         assert s.eligible == 0
 
-    async def test_n11_sibling_cancels(self) -> None:
-        pool = Pool(resources=_res(1), max_attempts=3, cooldown_table=FAST_TABLE)
-        oldest_started = asyncio.Event()
-        middle_started = asyncio.Event()
+    @pytest.mark.parametrize("signal", [CooldownResource, DisableResource])
+    async def test_sibling_cancel_counters(
+        self, ops: Ops, signal: type[Exception]
+    ) -> None:
+        pool = Pool(_res(1))
+        started, fail, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def oldest(_: Resource[str]) -> str:
-            oldest_started.set()
-            await middle_started.wait()
-            await asyncio.sleep(0.2)
+            started.set()
+            await finish.wait()
             return "oldest-ok"
 
         async def middle(_: Resource[str]) -> None:
-            middle_started.set()
-            await asyncio.sleep(0.03)
-            raise CooldownResource(cooldown_seconds=10.0, reason="hot")
+            started.set()
+            await fail.wait()
+            raise signal()
 
         async def youngest(_: Resource[str]) -> str:
-            try:
-                await asyncio.sleep(1.0)
-                return "youngest-ok"
-            except asyncio.CancelledError:
-                raise
-
-        oldest_task = asyncio.create_task(pool.run(oldest))
-        await oldest_started.wait()
-        middle_task = asyncio.create_task(pool.run(middle))
-        await middle_started.wait()
-        youngest_task = asyncio.create_task(pool.run(youngest))
-        await asyncio.sleep(0.01)
-
-        assert await oldest_task == "oldest-ok"
-        with pytest.raises((PoolExhausted, asyncio.CancelledError)):
-            await middle_task
-        with pytest.raises((PoolExhausted, asyncio.CancelledError)):
-            await youngest_task
-
-        s = pool.stats()
-        assert s.sibling_cancels == 1
-        assert s.resources["r0"].sibling_cancels == 1
-        assert s.cooldowns == 1
-
-    async def test_n15_disable_sibling_cancels(self) -> None:
-        pool = Pool(resources=_res(1), max_attempts=3, cooldown_table=FAST_TABLE)
-        oldest_started = asyncio.Event()
-        middle_started = asyncio.Event()
-
-        async def oldest(_: Resource[str]) -> str:
-            oldest_started.set()
-            await middle_started.wait()
-            await asyncio.sleep(0.2)
-            return "oldest-ok"
-
-        async def middle(_: Resource[str]) -> None:
-            middle_started.set()
-            await asyncio.sleep(0.03)
-            raise DisableResource(reason="dead")
-
-        async def youngest(_: Resource[str]) -> str:
-            await asyncio.sleep(1.0)
+            started.set()
+            await finish.wait()
             return "youngest-ok"
 
-        oldest_task = asyncio.create_task(pool.run(oldest))
-        await oldest_started.wait()
-        middle_task = asyncio.create_task(pool.run(middle))
-        await middle_started.wait()
-        youngest_task = asyncio.create_task(pool.run(youngest))
-        await asyncio.sleep(0.01)
+        async with asyncio.timeout(3):
+            first = asyncio.create_task(pool.run(ops.op(oldest)))
+            await started.wait()
+            started.clear()
+            trigger = asyncio.create_task(pool.run(ops.op(middle)))
+            await started.wait()
+            started.clear()
+            last = asyncio.create_task(pool.run(ops.op(youngest)))
+            await started.wait()
+            fail.set()
+            with pytest.raises(PoolExhausted, match=signal.__name__):
+                await trigger
+            finish.set()
+            assert await first == "oldest-ok"
+            if ops.shape == "awaitable":
+                assert await last == "youngest-ok"
+            else:
+                with pytest.raises(PoolExhausted, match=signal.__name__):
+                    await last
 
-        assert await oldest_task == "oldest-ok"
-        with pytest.raises((PoolExhausted, asyncio.CancelledError)):
-            await middle_task
-        with pytest.raises((PoolExhausted, asyncio.CancelledError)):
-            await youngest_task
+        stats = pool.stats()
+        expected = int(ops.shape != "awaitable")
+        assert (
+            stats.sibling_cancels == stats.resources["r0"].sibling_cancels == expected
+        )
+        assert stats.cooldowns == int(signal is CooldownResource)
+        assert stats.disables == int(signal is DisableResource)
 
-        s = pool.stats()
-        assert s.sibling_cancels == 1
-        assert s.resources["r0"].sibling_cancels == 1
-        assert s.disables == 1
-
-    async def test_n12_remove_drops_resource_keeps_pool_counters(self) -> None:
+    async def test_n12_remove_drops_resource_keeps_pool_counters(
+        self, ops: Ops
+    ) -> None:
         pool = Pool(resources=_res(2), cooldown_table=FAST_TABLE)
 
         async def cool(_: Resource[str]) -> None:
             raise CooldownResource(reason="hot")
 
         with pytest.raises(PoolExhausted):
-            await pool.run(cool, max_attempts=1)
+            await pool.run(ops.op(cool), max_attempts=1)
         assert pool.stats().cooldowns == 1
         assert "r0" in pool.stats().resources
 
@@ -2851,14 +2725,14 @@ class TestStats:
         assert rs.cooldowns == 0
         assert pool.stats().cooldowns == 1
 
-    async def test_n13_validation_error_does_not_count(self) -> None:
+    async def test_n13_validation_error_does_not_count(self, ops: Ops) -> None:
         pool = Pool(resources=_res(1), cooldown_table=FAST_TABLE)
 
         async def ok(r: Resource[str]) -> str:
             return r.value
 
         with pytest.raises(ValueError):
-            await pool.run(ok, max_attempts=0)
+            await pool.run(ops.op(ok), max_attempts=0)
         s = pool.stats()
         assert s.runs_ok == s.runs_error == s.runs_exhausted == 0
         assert s.attempts == 0
@@ -2998,9 +2872,10 @@ async def test_retry_backoff_frees_capacity(ops: Ops) -> None:
         assert await retry == "v0"
 
 
-async def test_retired_siblings_keep_the_original_disable_signal() -> None:
+async def test_retired_siblings_keep_the_original_disable_signal(ops: Ops) -> None:
     pool = Pool(_res(1))
     started, release = asyncio.Event(), asyncio.Event()
+    finish = asyncio.Event()
 
     async def older(_: Resource[str]) -> str:
         started.set()
@@ -3009,20 +2884,24 @@ async def test_retired_siblings_keep_the_original_disable_signal() -> None:
 
     async def younger(_: Resource[str]) -> str:
         started.set()
-        await asyncio.Event().wait()
-        return "unreachable"
+        await finish.wait()
+        return "finished"
 
     async with asyncio.timeout(3):
-        first = asyncio.create_task(pool.run(older))
+        first = asyncio.create_task(pool.run(ops.op(older)))
         await started.wait()
         started.clear()
-        second = asyncio.create_task(pool.run(younger))
+        second = asyncio.create_task(pool.run(ops.op(younger)))
         await started.wait()
         await pool.remove("r0")
         await pool.add("r0", "replacement")
         release.set()
         with pytest.raises(PoolExhausted, match="DisableResource"):
             await first
-        with pytest.raises(PoolExhausted, match="DisableResource"):
-            await second
+        finish.set()
+        if ops.shape == "awaitable":
+            assert await second == "finished"
+        else:
+            with pytest.raises(PoolExhausted, match="DisableResource"):
+                await second
     assert pool.stats().resources["r0"].sibling_cancels == 0

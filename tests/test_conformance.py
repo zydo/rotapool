@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
-"""Optional scenario table driven by ROTAPOOL_SCENARIOS or conformance/scenarios.yaml."""
+"""Exercise conformance scenarios with all supported operation shapes."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ import pytest
 import yaml
 
 from rotapool import CooldownResource, DisableResource, Pool, PoolExhausted, Resource
+
+from .operations import Ops
 
 STRATEGY = {"least_in_flight": "round_robin", "primary_backup": "primary_backup"}
 
@@ -116,7 +118,8 @@ class _Run:
 
 
 class _Driver:
-    def __init__(self, scenario: dict[str, Any]) -> None:
+    def __init__(self, scenario: dict[str, Any], ops: Ops) -> None:
+        self.ops = ops
         self.scenario = scenario
         self.clock = VirtualClock()
         self.pool = _build_pool(scenario["pool"], self.clock)
@@ -153,7 +156,7 @@ class _Driver:
                 raise RuntimeError("conformance-operation-error")
             return resource.value
 
-        return op
+        return self.ops.op(op)
 
     def _opts(self, run: _Run) -> dict[str, Any]:
         cfg = self.scenario["pool"]
@@ -319,9 +322,9 @@ def _check(actual: dict[str, Any], expect: dict[str, Any]) -> list[str]:
 
 @pytest.mark.skipif(not _SCENARIOS, reason="scenarios.yaml not found")
 @pytest.mark.parametrize("scenario", _SCENARIOS, ids=lambda s: s["id"])
-async def test_conformance_scenario(scenario: dict[str, Any]) -> None:
+async def test_conformance_scenario(scenario: dict[str, Any], ops: Ops) -> None:
     try:
-        driver = _Driver(scenario)
+        driver = _Driver(scenario, ops)
     except TypeError as exc:
         pytest.fail(f"pool construction failed ({exc}); actual=construction_error")
     await driver.run_steps()

@@ -11,7 +11,7 @@ import random
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -61,6 +61,30 @@ R = TypeVar("R")
 _DEFAULT_COOLDOWN_TABLE: tuple[float, ...] = (30.0, 120.0, 300.0, 600.0)
 
 Strategy = Literal["round_robin", "primary_backup"]
+
+
+class _CooldownWaiters:
+    """A pool's waiters on one schedule share a single notification."""
+
+    def __init__(self) -> None:
+        self.changed = asyncio.Event()
+        self._count = 0
+        self._subscriptions: list[set[asyncio.Event]] = []
+
+    def join(self, resources: Iterable[Resource[Any]]) -> None:
+        if not self._count:
+            # Keep only the sets, so a removed resource's value can be freed.
+            for resource in resources:
+                resource._waiters.add(self.changed)
+                self._subscriptions.append(resource._waiters)
+        self._count += 1
+
+    def leave(self) -> None:
+        self._count -= 1
+        if not self._count:
+            for subscribers in self._subscriptions:
+                subscribers.discard(self.changed)
+            self._subscriptions.clear()
 
 
 @dataclass
@@ -131,7 +155,8 @@ class Pool(AgentReadableMixin, Generic[T]):
 
         cooldown_table: cooldown durations (seconds) indexed by ``consecutive_cooldown``
             count on a resource. Each consecutive ``CooldownResource`` from the same
-            resource escalates one slot; the counter resets on the next success.
+            resource escalates one slot. A successful attempt admitted after
+            the latest cooldown resets the counter.
             Counts past the table length clamp to the last entry. Per-event
             ``CooldownResource(cooldown_seconds=...)`` (e.g. from ``Retry-After``)
             supplies that event's duration instead of the table, without resetting
@@ -142,8 +167,9 @@ class Pool(AgentReadableMixin, Generic[T]):
 
         strategy: how the pool picks among resources that are eligible (not disabled,
             not cooling down, not at ``max_in_flight``). Pool-level by design --
-            varying strategy per call would mix policies on one resource set; if you
-            need both, use two pools sharing the same ``Resource`` objects.
+            use one pool for an exclusive backend. Pools on the same event loop
+            that receive the same ``Resource`` instance share capacity and health.
+            Sibling cancellation, counters and hooks remain local to each pool.
 
             - ``"round_robin"`` (default): fewest in-flight first, then oldest
               ``last_acquired_at``. Best-effort fairness -- the pool can't predict
@@ -155,7 +181,7 @@ class Pool(AgentReadableMixin, Generic[T]):
               ``resources`` in is the priority ranking.
 
         on_state_change: optional monitoring hook invoked as
-            ``on_state_change(resource_id, old_status, new_status)`` the moment
+            ``on_state_change(resource_id, old_status, new_status, seq)`` the moment
             a resource's health status changes, so operators can log or alert
             without polling ``snapshot()``. Delivery rules:
 
@@ -183,15 +209,14 @@ class Pool(AgentReadableMixin, Generic[T]):
             they can retry elsewhere. When False, those younger usages run to
             completion and deliver their own result to their own caller.
             Administrative ``disable()`` never cancels in-flight work, regardless
-            of this flag. Sibling cancellation is at-least-once: the cancelled
-            operation may already have reached the backend, so non-idempotent
-            operations MUST set this to False.
+            of this flag. Cancelled work may already have reached the backend.
+            To prevent replay by the pool, set this to False and max_attempts
+            to 1. A signalling operation can otherwise retry on its own.
 
         probe_on_recovery: when True, a resource whose cooldown has just expired
-            is admitted with an effective ``max_in_flight`` of 1 until a success
-            (half-open probe). A failed probe re-enters cooldown and advances
-            escalation. Default False: expiry restores the configured cap for
-            every caller at once.
+            is admitted with an effective ``max_in_flight`` of 1 until a call
+            admitted after expiry succeeds. A probe raising CooldownResource
+            advances escalation. By default expiry restores the configured cap.
         """
         # resource_id -> resource
         self._resources: dict[str, Resource[T]] = self._build_resources(resources)
@@ -240,7 +265,6 @@ class Pool(AgentReadableMixin, Generic[T]):
                 f"{type(probe_on_recovery).__name__}"
             )
         self._probe_on_recovery: bool = probe_on_recovery
-        self._probing: set[str] = set()
 
         # Monotonic counters live on the pool, not on Resource (two pools may
         # share Resource objects). Resource counters are membership-scoped;
@@ -258,6 +282,8 @@ class Pool(AgentReadableMixin, Generic[T]):
 
         # resource_id -> { usage_id_set }
         self._inflight_by_resource: dict[str, set[str]] = {}
+        # Removed instances still consume capacity on a replacement in this pool.
+        self._draining: dict[str, int] = {}
 
         # Monotonic per-pool sequence used to order usages exactly. Wall-clock and
         # monotonic timestamps can tie on fast acquisitions; cancellation semantics
@@ -266,8 +292,8 @@ class Pool(AgentReadableMixin, Generic[T]):
 
         # Wakes wait_for_cooldown sleepers when eligibility or a cooldown expiry
         # may have changed: admin add/enable/disable/remove, and a cooldown or
-        # disable signal. Cleared by a waiter immediately before it sleeps.
-        self._wait_pulse: asyncio.Event = asyncio.Event()
+        # disable signal. A signalled event stays set for all existing waiters.
+        self._waiters = _CooldownWaiters()
 
         # Test-only knobs: the conformance virtual clock sets these to its
         # now() / sleep(). Left as None in production, and the fallbacks below
@@ -352,7 +378,8 @@ class Pool(AgentReadableMixin, Generic[T]):
 
         request_id: opaque string attached to every `Usage` created by this call.
             Useful for correlating logs, metrics, or tracing back to the original
-            caller (e.g. an HTTP request-id header). Auto-generated UUID when None.
+            caller (e.g. an HTTP request-id header). An omitted, empty or None
+            value generates one UUID for the entire run.
         """
         rid = request_id or str(uuid.uuid4())
         # `not >=` instead of `<`: also rejects NaN, which would otherwise pass
@@ -410,17 +437,15 @@ class Pool(AgentReadableMixin, Generic[T]):
         last_error: BaseException | None = None
 
         for attempt_num in range(effective_attempts):
-            if deadline is not None and self._timestamp() >= deadline:
-                raise PoolExhausted(f"deadline exceeded after {attempt_num} attempt(s)")
-
-            acquired = await self._acquire(rid)
-            if acquired is None and wait_for_cooldown:
-                acquired = await self._acquire_after_cooldown(
-                    rid, retry_delay, deadline
-                )
-            if acquired is None:
-                raise PoolExhausted("no eligible resource in pool")
-            resource, usage = acquired
+            while True:
+                acquired = await self._acquire(rid, deadline, attempt_num)
+                if acquired is not None:
+                    resource, usage = acquired
+                    break
+                if not wait_for_cooldown or not await self._wait_for_cooldown(
+                    retry_delay, deadline
+                ):
+                    raise PoolExhausted("no eligible resource in pool")
 
             try:
                 awaited = operation(resource)
@@ -490,7 +515,7 @@ class Pool(AgentReadableMixin, Generic[T]):
                 raise
 
             finally:
-                await self._cleanup_usage(usage)
+                await self._cleanup_usage(resource, usage)
 
             # Only retryable failures reach here. Backoff consumes no capacity.
             if attempt_num < effective_attempts - 1:
@@ -607,15 +632,13 @@ class Pool(AgentReadableMixin, Generic[T]):
                 cooldowns=c.cooldowns,
                 disables=c.disables,
                 sibling_cancels=c.sibling_cancels,
+                probing=status == "healthy" and self._is_probing(r),
             )
             resources[rid] = rs
             in_flight += inflight
             by_status[status] += 1
-            cap = self._effective_max_in_flight(r)
-            if status == "healthy" and (cap is None or inflight < cap):
-                eligible += 1
-            if status == "healthy" and cap is not None and inflight >= cap:
-                saturated += 1
+            eligible += rs.eligible
+            saturated += rs.saturated
 
         pc = self._pool_counters
         return PoolStats(
@@ -645,7 +668,7 @@ class Pool(AgentReadableMixin, Generic[T]):
         expired cooldown can linger as ``cooling_down`` on an idle pool. Report
         the effective status without mutating state (callers are lock-free).
         """
-        inflight = len(self._inflight_by_resource.get(r.resource_id, set()))
+        inflight = self._in_flight(r)
         status = r.status
         if status == "cooling_down" and r.cooldown_until <= now:
             status = "healthy"
@@ -654,11 +677,12 @@ class Pool(AgentReadableMixin, Generic[T]):
         )
         return status, inflight, cooldown_remaining
 
-    def _effective_max_in_flight(self, r: Resource[T]) -> int | None:
-        if r.resource_id in self._probing:
-            configured = r.max_in_flight
-            return 1 if configured is None else min(configured, 1)
-        return r.max_in_flight
+    def _in_flight(self, r: Resource[T]) -> int:
+        return r._in_flight + self._draining.get(r.resource_id, 0)
+
+    def _is_probing(self, r: Resource[T]) -> bool:
+        # Called for effectively healthy resources, including lazy expiry.
+        return self._probe_on_recovery and r._recovery is not None
 
     async def add(
         self,
@@ -715,7 +739,7 @@ class Pool(AgentReadableMixin, Generic[T]):
             # never observes a missing counter dict entry.
             self._resource_counters[resource.resource_id] = _ResourceCounters()
             self._resources[resource.resource_id] = resource
-            self._wait_pulse.set()
+            self._waiters.changed.set()
         return resource
 
     async def enable(self, resource_id: str) -> None:
@@ -736,9 +760,9 @@ class Pool(AgentReadableMixin, Generic[T]):
             # callback (if any) observes the fully-recovered resource.
             resource.cooldown_until = 0.0
             resource.consecutive_cooldown = 0
-            self._probing.discard(resource.resource_id)
+            resource._recovery = None
             self._set_resource_status_locked(resource, "healthy")
-            self._wait_pulse.set()
+            resource._wake_waiters()
         self._flush_state_change_events()
 
     async def disable(self, resource_id: str) -> None:
@@ -756,7 +780,7 @@ class Pool(AgentReadableMixin, Generic[T]):
         async with self._lock:
             resource = self._get_resource(resource_id)
             self._set_resource_status_locked(resource, "disabled")
-            self._wait_pulse.set()
+            resource._wake_waiters()
         self._flush_state_change_events()
 
     async def remove(self, resource_id: str) -> None:
@@ -793,7 +817,10 @@ class Pool(AgentReadableMixin, Generic[T]):
             # Keep shared capacity accounting by ID, but isolate health signals
             # and cancellation across successive memberships of that ID.
             group = object()
-            for uid in self._inflight_by_resource.get(resource_id, ()):
+            ids = self._inflight_by_resource.get(resource_id, ())
+            if ids:
+                self._draining[resource_id] = len(ids)
+            for uid in ids:
                 usage = self._usages[uid]
                 if usage.retired_group is None:
                     usage.retired_group = group
@@ -802,8 +829,7 @@ class Pool(AgentReadableMixin, Generic[T]):
             # id, never a ghost series for a removed one.
             del self._resources[resource_id]
             self._resource_counters.pop(resource_id, None)
-            self._probing.discard(resource_id)
-            self._wait_pulse.set()
+            self._waiters.changed.set()
 
     def _get_resource(self, resource_id: str) -> Resource[T]:
         resource = self._resources.get(resource_id)
@@ -891,7 +917,9 @@ class Pool(AgentReadableMixin, Generic[T]):
                 )
         return dict(resources)
 
-    async def _acquire(self, request_id: str) -> tuple[Resource[T], Usage] | None:
+    async def _acquire(
+        self, request_id: str, deadline: float | None, attempt_num: int
+    ) -> tuple[Resource[T], Usage] | None:
         """Atomically select an eligible resource and register a usage on it.
 
         Returns (resource, usage) on success or None if no resource is eligible (all
@@ -899,10 +927,15 @@ class Pool(AgentReadableMixin, Generic[T]):
         registration share one lock acquisition to keep the derived in-flight count
         consistent.
         """
-        now = self._timestamp()
         acquired: tuple[Resource[T], Usage] | None = None
 
         async with self._lock:
+            # Every admission, including a timer or admin wake, goes through
+            # this check before changing counters or consuming capacity.
+            now = self._timestamp()
+            if deadline is not None and now >= deadline:
+                raise PoolExhausted(f"deadline exceeded after {attempt_num} attempt(s)")
+
             candidates: list[Resource[T]] = []
 
             for r in self._resources.values():
@@ -912,13 +945,11 @@ class Pool(AgentReadableMixin, Generic[T]):
                 if r.status == "cooling_down":
                     if r.cooldown_until <= now:
                         self._set_resource_status_locked(r, "healthy")
-                        if self._probe_on_recovery:
-                            self._probing.add(r.resource_id)
                     else:
                         continue
 
-                current = len(self._inflight_by_resource.get(r.resource_id, set()))
-                cap = self._effective_max_in_flight(r)
+                current = self._in_flight(r)
+                cap = 1 if self._is_probing(r) else r.max_in_flight
                 if cap is not None and current >= cap:
                     continue
 
@@ -932,10 +963,7 @@ class Pool(AgentReadableMixin, Generic[T]):
                 else:
                     selected = min(
                         candidates,
-                        key=lambda r: (
-                            len(self._inflight_by_resource.get(r.resource_id, set())),
-                            r.last_acquired_at,
-                        ),
+                        key=lambda r: (self._in_flight(r), r.last_acquired_at),
                     )
                 selected.last_acquired_at = now
                 self._next_acquisition_order += 1
@@ -949,7 +977,9 @@ class Pool(AgentReadableMixin, Generic[T]):
                     resource_id=selected.resource_id,
                     acquired_at=now,
                     acquisition_order=self._next_acquisition_order,
+                    recovery=selected._recovery,
                 )
+                selected._in_flight += 1
                 self._usages[usage.usage_id] = usage
                 self._inflight_by_resource.setdefault(selected.resource_id, set()).add(
                     usage.usage_id
@@ -958,59 +988,45 @@ class Pool(AgentReadableMixin, Generic[T]):
         self._flush_state_change_events()
         return acquired
 
-    async def _acquire_after_cooldown(
-        self, request_id: str, retry_delay: float, deadline: float | None
-    ) -> tuple[Resource[T], Usage] | None:
-        """Sleep until the earliest cooldown expiry, then retry `_acquire`.
+    async def _wait_for_cooldown(
+        self, retry_delay: float, deadline: float | None
+    ) -> bool:
+        """Wait for the earliest expiry or a change, then recheck admission.
 
-        Loops because waking up does not guarantee eligibility: the expired resource
-        may have been re-cooled by a concurrent failure (possibly extending its
-        cooldown), or it may sit at `max_in_flight` while another resource is still
-        cooling. Each iteration either acquires, sleeps toward a cooldown expiry, or
-        gives up:
-
-        - returns None when nothing is cooling -- only a cooldown gives a known
-          wake-up time, so disabled or saturated resources are never waited on;
-        - raises PoolExhausted when the earliest expiry is at or past `deadline`,
-          since sleeping out the deadline provably cannot help.
-
-        The wake-up is jittered to ``wake + retry_delay * uniform(0, 1)`` so
-        concurrent waiters do not all fire at the exact cooldown expiry and stampede
-        the recovered resource. The jitter is additive (waking early would just fail
-        and loop), reuses ``retry_delay`` as the pause-granularity knob (0 disables
-        it, like every other pause), and is capped by ``deadline``.
-
-        The sleep is interruptible via ``self._wait_pulse``. Admin
-        ``add()`` / ``enable()`` / ``disable()`` / ``remove()`` and a
-        ``CooldownResource`` or ``DisableResource`` signal set that event, so
-        the waiter re-evaluates immediately instead of sleeping out a plan
-        those calls just invalidated. A spurious wake-up (the change did not
-        affect this waiter) is harmless -- the loop recomputes.
+        Only cooling resources provide a wake time. Return False if none
+        are cooling. An expiry at or after the deadline cannot help.
         """
-        acquired: tuple[Resource[T], Usage] | None = None
-        while acquired is None:
-            async with self._lock:
-                wakes = [
-                    r.cooldown_until
-                    for r in self._resources.values()
-                    if r.status == "cooling_down"
-                ]
-                if not wakes:
-                    return None
-                wake = min(wakes)
-                if deadline is not None and wake >= deadline:
-                    raise PoolExhausted(
-                        f"earliest cooldown ends {wake - deadline:.3f}s after deadline"
-                    )
-                target = wake + retry_delay * random.uniform(0.0, 1.0)
-                if deadline is not None:
-                    target = min(target, deadline)
-                delay = max(target - self._timestamp(), 0.0)
-                self._wait_pulse.clear()
+        async with self._lock:
+            wakes = [
+                r.cooldown_until
+                for r in self._resources.values()
+                if r.status == "cooling_down"
+            ]
+            if not wakes:
+                return False
+            wake = min(wakes)
+            if deadline is not None and wake >= deadline:
+                raise PoolExhausted(
+                    f"earliest cooldown ends {wake - deadline:.3f}s after deadline"
+                )
+            target = wake + retry_delay * random.uniform(0.0, 1.0)
+            if deadline is not None:
+                target = min(target, deadline)
+            delay = target - self._timestamp()
+
+            # A waiter may still be scheduling Event.wait() when another
+            # waiter arrives. Give new plans a fresh event, never clear one.
+            if self._waiters.changed.is_set():
+                self._waiters = _CooldownWaiters()
+            waiters = self._waiters
+            waiters.join(self._resources.values())
+
+        try:
             if delay > 0:
-                await self._race_wait_pulse(delay)
-            acquired = await self._acquire(request_id)
-        return acquired
+                await self._race_wait_pulse(delay, waiters.changed)
+        finally:
+            waiters.leave()
+        return True
 
     async def _on_ok(self, usage: Usage) -> None:
         """Resource is operational. Reset cooldown state.
@@ -1034,10 +1050,16 @@ class Pool(AgentReadableMixin, Generic[T]):
             if rc is not None:
                 rc.successes += 1
             resource = self._resources.get(usage.resource_id)
-            if resource is not None and resource.status == "healthy":
+            # Expiry can restore healthy status while an older request
+            # drains. Only work admitted in this recovery can complete it.
+            if (
+                resource is not None
+                and resource.status == "healthy"
+                and usage.recovery is resource._recovery
+            ):
                 resource.cooldown_until = 0.0
                 resource.consecutive_cooldown = 0
-                self._probing.discard(usage.resource_id)
+                resource._recovery = None
 
     async def _on_cooldown(
         self, usage: Usage, cooldown_seconds: float | None = None
@@ -1073,7 +1095,7 @@ class Pool(AgentReadableMixin, Generic[T]):
 
                 resource.status = "cooling_down"
                 resource.cooldown_until = max(resource.cooldown_until, now + cd)
-                self._probing.discard(resource.resource_id)
+                resource._recovery = object()
 
                 # Delivered even when old_status is already "cooling_down": an
                 # escalation or extension changes magnitude, not status, and the
@@ -1089,15 +1111,10 @@ class Pool(AgentReadableMixin, Generic[T]):
 
                 if self._cancel_siblings:
                     to_cancel = self._collect_younger_usages_locked(usage)
-                    n_cancel = len(to_cancel)
-                    if n_cancel:
-                        self._pool_counters.sibling_cancels += n_cancel
-                        if rc is not None:
-                            rc.sibling_cancels += n_cancel
-                self._wait_pulse.set()
+                resource._wake_waiters()
 
-        self._flush_state_change_events()
         self._cancel_tasks(to_cancel)
+        self._flush_state_change_events()
 
     async def _on_disable(self, usage: Usage) -> None:
         """Resource is permanently bad. Mark disabled and cancel younger usages on the
@@ -1117,41 +1134,31 @@ class Pool(AgentReadableMixin, Generic[T]):
             resource = self._resources.get(usage.resource_id)
             if usage.retired_group is None and resource is not None:
                 self._set_resource_status_locked(resource, "disabled")
+                resource._wake_waiters()
 
             if self._cancel_siblings:
-                to_cancel = self._collect_younger_usages_locked(usage, disabled=True)
-            n_cancel = len(to_cancel)
-            if n_cancel:
-                self._pool_counters.sibling_cancels += n_cancel
-                rc = self._resource_counters.get(usage.resource_id)
-                if usage.retired_group is None and rc is not None:
-                    rc.sibling_cancels += n_cancel
-            self._wait_pulse.set()
+                to_cancel = self._collect_younger_usages_locked(usage)
 
+        self._cancel_tasks(to_cancel, disabled=True)
         self._flush_state_change_events()
-        self._cancel_tasks(to_cancel)
 
-    async def _cleanup_usage(self, usage: Usage) -> None:
-        """Remove a usage from tracking. Implicitly decrements the derived in-flight
-        count for the resource. Idempotent."""
+    async def _cleanup_usage(self, resource: Resource[T], usage: Usage) -> None:
+        """Release shared capacity and any reservation on a replacement."""
         async with self._lock:
-            ids = self._inflight_by_resource.get(usage.resource_id)
-            if ids is not None:
+            if self._usages.pop(usage.usage_id, None) is not None:
+                resource._in_flight -= 1
+                rid = usage.resource_id
+                if usage.retired_group is not None:
+                    self._draining[rid] -= 1
+                    if not self._draining[rid]:
+                        del self._draining[rid]
+                ids = self._inflight_by_resource[rid]
                 ids.discard(usage.usage_id)
                 if not ids:
-                    self._inflight_by_resource.pop(usage.resource_id, None)
+                    del self._inflight_by_resource[rid]
 
-            self._usages.pop(usage.usage_id, None)
-
-    def _collect_younger_usages_locked(
-        self, failed_usage: Usage, *, disabled: bool = False
-    ) -> list[Usage]:
-        """Mark and return usages on the same resource acquired after failed.
-
-        MUST be called with `self._lock` held. Older usages are NOT touched -- they may
-        still succeed (e.g. an upstream request that the remote side already accepted).
-        The failed usage itself is also excluded.
-        """
+    def _collect_younger_usages_locked(self, failed_usage: Usage) -> list[Usage]:
+        """Collect cancellation candidates from the same membership under the lock."""
         to_cancel: list[Usage] = []
         ids = self._inflight_by_resource.get(failed_usage.resource_id, set())
         for usage_id in ids:
@@ -1164,12 +1171,10 @@ class Pool(AgentReadableMixin, Generic[T]):
                 and other.acquisition_order > failed_usage.acquisition_order
                 and other.usage_id != failed_usage.usage_id
             ):
-                other.status = "cancelled"
-                other.cancelled_by_disable = disabled
                 to_cancel.append(other)
         return to_cancel
 
-    async def _race_wait_pulse(self, delay: float) -> None:
+    async def _race_wait_pulse(self, delay: float, pulse: asyncio.Event) -> None:
         """Wait for admin pulse or ``delay`` seconds, whichever first.
 
         Used instead of ``Condition.wait`` + ``wait_for`` so tests can inject
@@ -1186,7 +1191,7 @@ class Pool(AgentReadableMixin, Generic[T]):
                 first_done.set_result(None)
 
         sleep_t = asyncio.ensure_future(self._sleep_for(delay))
-        pulse_t = asyncio.ensure_future(self._wait_pulse.wait())
+        pulse_t = asyncio.ensure_future(pulse.wait())
         sleep_t.add_done_callback(_finish)
         pulse_t.add_done_callback(_finish)
         try:
@@ -1215,13 +1220,23 @@ class Pool(AgentReadableMixin, Generic[T]):
             delay = min(delay, max(deadline - self._timestamp(), 0.0))
         await self._sleep_for(delay)
 
-    @staticmethod
-    def _cancel_tasks(usages: list[Usage]) -> None:
-        # Cancel outside the lock -- task.cancel() can trigger callbacks that try to
-        # reacquire it.
-        for u in usages:
-            if u.task is not None:
-                u.task.cancel()
+    def _cancel_tasks(self, usages: list[Usage], *, disabled: bool = False) -> None:
+        # cancel() can invoke user code, so call it outside the lock. No
+        # suspension occurs between cancellation and recording its origin.
+        for usage in usages:
+            task = usage.task
+            if (
+                task is None
+                or task.done()
+                or (isinstance(task, asyncio.Task) and task.cancelling())
+                or not task.cancel()
+            ):
+                continue
+            usage.status = "cancelled"
+            usage.cancelled_by_disable = disabled
+            self._pool_counters.sibling_cancels += 1
+            if usage.retired_group is None:
+                self._resource_counters[usage.resource_id].sibling_cancels += 1
 
     @classmethod
     def __agent_notes__(cls) -> str:
@@ -1384,8 +1399,10 @@ N ``run()`` invocations.
   ``await pool.remove(id)`` (enable also clears any cooldown and resets the
   escalation counter; disable never cancels in-flight work; remove drops the
   resource and its value entirely while in-flight work drains).
-- Share one ``Pool`` across asyncio event loops -- the lock binds to the loop
-  where it was first awaited.
+- Share a pool or resource across asyncio event loops. Use a single pool
+  for an exclusive backend. On one loop, the same Resource instance passed
+  to multiple constructors shares health and capacity. Separate instances
+  have independent limits even when the IDs match.
 - Scrape ``snapshot()`` for Prometheus / rates -- it has no counters and
   ``last_acquired_at`` is process-monotonic. Use ``stats()``.
 - Construct ``PoolStats`` / ``ResourceStats`` -- call ``stats()``.
@@ -1398,11 +1415,10 @@ N ``run()`` invocations.
 
 ### Gotcha
 
-Cooldown/disable cancels YOUNGER in-flight usages on the same resource and
-retries them elsewhere unless ``cancel_siblings=False``; OLDER usages run to
-completion (they may already have side effects upstream). The default is
-at-least-once: cancelled work may already have reached the backend. ``asyncio.CancelledError`` from sibling
-cancellation is swallowed and retried; only OUTER caller cancellation
-propagates, including when it lands in the same event-loop turn as a
-sibling cancellation.
+Cooldown or disable can cancel younger in-flight usages of the same
+resource in this pool. The pool retries sibling cancellations while
+budget remains. Caller cancellation and independent operation cancellation
+propagate. To prevent replay, combine ``cancel_siblings=False`` with
+``max_attempts=1``. A signalling operation can otherwise retry on its own.
+Use a stable upstream idempotency key for writes that may be retried.
 """
