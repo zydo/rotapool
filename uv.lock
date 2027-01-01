@@ -4,11 +4,11 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "agent-readable"
-version = "0.3.1"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7c/58/5874285dbf2e7c245adb1c098240747719bd4e4b6eabe6e4871b99207b22/agent_readable-0.3.1.tar.gz", hash = "sha256:a8197711e9bddd99f982aadb9b2e9909ed8c42a2698d8063cd872cb55af47e66", size = 51159753, upload-time = "2026-08-23T12:28:34.14Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b7/c3/54336c1c85b7125293021502d674ec18ba16d9821317f668e628a97beb9f/agent_readable-0.4.0.tar.gz", hash = "sha256:f9e7dc7f7a6091ce6c250e97fdc5deb5fbdd0ee575264afe1bfd0321ac27e267", size = 51165935, upload-time = "2026-12-25T12:11:36.584Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/66/cc/ff082592de3bc8f0da9087555c60fc618d5e1dc2d9fcc0250fb055ede74c/agent_readable-0.3.1-py3-none-any.whl", hash = "sha256:6126082d0f0723cc336a4bcd32d6f5d37629f1d6732d16adef3883a7ca2ea42d", size = 13563, upload-time = "2026-08-23T12:28:31.692Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/9a/cb3aa77b5d47d7295bc7f4c1ae572dc3901d0334f7d74296fd1b91135bb6/agent_readable-0.4.0-py3-none-any.whl", hash = "sha256:2fab5ef7c0c53f32f1e61d9a1b289ee61e276aa2c82a5bad057dec91a3c14541", size = 16170, upload-time = "2026-12-25T12:11:33.997Z" },
 ]
 
 [[package]]
