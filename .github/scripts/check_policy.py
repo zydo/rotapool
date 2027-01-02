@@ -12,7 +12,7 @@ SPDX = f"SPDX-License-Identifier: {LICENSE_ID}"
 
 # Pin the complete reviewed text, including attribution. Normalize checkout
 # line endings so Windows and Unix checkouts agree.
-LICENSE_SHA256 = "66eb50c6d1dd8f24f48cdc0e97b138290258749adacb4bd02e930659fbd03690"
+LICENSE_SHA256 = "c1a71fdf279f3b6cb1d519b03d9ced65fdc2e4a8e24d212774f0a3d651f07747"
 license_text = Path("LICENSE").read_text(encoding="utf-8")
 if hashlib.sha256(license_text.encode()).hexdigest() != LICENSE_SHA256:
     raise SystemExit(
