@@ -27,6 +27,62 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-26.04
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - id: diff
+        name: Skip tests when only license files changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          def license_path(path):
+              name = path.rsplit('/', 1)[-1]
+              if name == 'LICENSE' or name.startswith('LICENSE.') or name.startswith('LICENSE-'):
+                  return True
+              return path.startswith('LICENSES/') or '/LICENSES/' in path
+          def decide():
+              event = os.environ['EVENT']
+              if event == 'pull_request':
+                  base, head = os.environ.get('BASE', ''), os.environ.get('HEAD', '')
+              elif event == 'push':
+                  base, head = os.environ.get('BEFORE', ''), os.environ.get('SHA', '')
+                  if base == '0' * 40:
+                      return 'true', 'New branch: run tests.'
+              else:
+                  return 'true', 'Called workflow: run tests.'
+              if not (re.fullmatch('[0-9a-f]{40}', base or '') and re.fullmatch('[0-9a-f]{40}', head or '')):
+                  return 'true', 'Commits unknown: run tests.'
+              try:
+                  compare = json.loads(subprocess.check_output(
+                      ['gh', 'api', f"repos/{os.environ['GH_REPO']}/compare/{base}...{head}"]))
+                  files = compare.get('files')
+              except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+                  return 'true', 'Comparison unavailable: run tests.'
+              if not files or len(files) >= 300:
+                  return 'true', 'Changed files unknown or truncated: run tests.'
+              paths = [path for entry in files
+                       for path in (entry.get('filename'), entry.get('previous_filename')) if path]
+              code = [path for path in paths if not license_path(path)]
+              if code:
+                  return 'true', f'{len(code)} non-license path(s) changed: run tests.'
+              return 'false', 'License-only change: skip tests.'
+          code, reason = decide()
+          print(reason)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f'code={code}\n')
+          PY
+
   lint:
     runs-on: ubuntu-26.04
     steps:
@@ -50,6 +106,8 @@ jobs:
         run: uv run pyright
 
   test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     strategy:
       matrix:
